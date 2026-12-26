@@ -38,9 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
     logs.add_argument("--path", action="store_true", help="print only the log file's location")
 
     update = commands.add_parser("update", help="report progress from inside a running job")
-    update.add_argument("count", metavar="DONE[/TOTAL]")
+    update.add_argument("count", metavar="DONE[/TOTAL]", nargs="?")
     update.add_argument("--step", default="")
     update.add_argument("--message", default="")
+    waiting = update.add_mutually_exclusive_group()
+    waiting.add_argument("--waiting", metavar="REASON", help="the job needs the user, for example an approval")
+    waiting.add_argument("--resume", action="store_true", help="the job continues after waiting")
     update.add_argument("--job", type=int, help="default: the job this runs in")
     return parser
 
@@ -79,6 +82,7 @@ def cmd_run(args: argparse.Namespace, command: list[str], store: Store, root: Pa
 
 
 def cmd_watch(args: argparse.Namespace, store: Store) -> int:
+    platform_.enable_ansi()  # before rich looks at the console
     console = Console()
     job = find_job(store, args.id)
     try:
@@ -107,8 +111,12 @@ def cmd_logs(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_update(args: argparse.Namespace, store: Store) -> int:
-    count = parse_count(args.count)
-    if count is None:
+    if args.count is None and args.waiting is None and not args.resume:
+        return fail("nothing to report; give DONE/TOTAL, --waiting REASON or --resume")
+    if args.count is None and (args.step or args.message):
+        return fail("--step and --message need a count such as 5/10")
+    count = parse_count(args.count) if args.count is not None else None
+    if args.count is not None and count is None:
         return fail(f"invalid progress {args.count!r}; use DONE/TOTAL such as 5/10, or DONE if the total is unknown")
     job_id = args.job
     if job_id is None:
@@ -119,7 +127,12 @@ def cmd_update(args: argparse.Namespace, store: Store) -> int:
     job = find_job(store, job_id)
     if not job.active:
         return fail(f"job {job.id} has already ended ({job.status})")
-    store.record(job.id, Progress(*count, step=args.step, message=args.message), "update")
+    if count is not None:
+        store.record(job.id, Progress(*count, step=args.step, message=args.message), "update")
+    if args.waiting is not None:
+        store.set_waiting(job.id, args.waiting)
+    elif args.resume:
+        store.resume(job.id)
     return 0
 
 

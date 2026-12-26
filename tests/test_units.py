@@ -2,6 +2,7 @@ import io
 
 import pytest
 from rich.console import Console
+from rich.panel import Panel
 
 from etarange import platform_, ui
 from etarange.progress import LineSplitter, Progress, clean, last_visible_line, parse_count, parse_line
@@ -40,6 +41,14 @@ def test_splitter_handles_carriage_returns_and_split_characters():
     raw = "bir\rişlem\r\nson".encode()
     lines = [line for i in range(len(raw)) for line in splitter.feed(raw[i : i + 1])]
     assert lines + splitter.flush() == ["bir", "işlem", "son"]
+
+
+def test_report_glued_to_an_open_line_is_split_off():
+    assert LineSplitter().feed(b"50%|#| 5/10 [00:05]::etarange:: waiting ok?\n") == [
+        "50%|#| 5/10 [00:05]", "::etarange:: waiting ok?",
+    ]  # fmt: skip
+    quoted = b"print('::etarange:: 5/10')\n"
+    assert LineSplitter().feed(quoted) == [quoted.decode().strip()]
 
 
 def test_non_utf8_output_uses_fallback():
@@ -119,6 +128,19 @@ def test_no_percentage_without_a_total(tmp_path):
     job = store.create_job("a", ".", "x")
     store.record(job.id, Progress(7), "line")
     console = Console(file=io.StringIO(), width=80)
-    console.print(ui.render(store.job(job.id), store.steps(job.id), "", 0, 0, 80))
+    console.print(ui.render(store.job(job.id), store.steps(job.id), [], "", 0, 0, 80))
     assert "7 done" in console.file.getvalue() and "%" not in console.file.getvalue()
     store.close()
+
+
+def test_painter_draws_over_the_old_frame_without_erasing():
+    out = io.StringIO()
+    console = Console(file=out, width=40, height=30, force_terminal=True, legacy_windows=False)
+    painter = ui.Painter(console)
+    painter.paint(Panel("one\ntwo"))
+    for text, erases in (("three\nfour", False), ("short", True)):
+        out.seek(0)
+        out.truncate()
+        painter.paint(Panel(text))
+        assert out.getvalue().startswith("\x1b[3A\r")
+        assert ("\x1b[J" in out.getvalue()) == erases

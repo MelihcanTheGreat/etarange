@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 
+from rich import box
 from rich.console import Console, Group
-from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -14,16 +15,19 @@ from rich.text import Text
 from etarange.launcher import reconcile
 from etarange.platform_ import console_encoding
 from etarange.progress import last_visible_line
-from etarange.store import DONE, ERROR, RUNNING, STARTING, Job, Step, Store
+from etarange.store import DONE, ERROR, RUNNING, STARTING, WAITING, Job, Pause, Step, Store
 
 FPS = 10
 READ_EVERY = 0.4
+MAX_BARS = 3
+MAX_EARLIER = 4
 _TAIL_BYTES = 8192
 
 # Only glyphs that legacy console fonts have.
 _WAVE = "░▒▓█▓▒"
 _SPINNER = "|/-\\"
-_COLORS = {STARTING: "yellow", RUNNING: "cyan", DONE: "green", ERROR: "red"}
+_MOVING = (STARTING, RUNNING)
+_COLORS = {STARTING: "cyan", RUNNING: "cyan", WAITING: "yellow", DONE: "green", ERROR: "red"}
 
 
 def format_duration(seconds: float) -> str:
@@ -40,7 +44,7 @@ def elapsed(job: Job, now: float) -> float:
 
 def progress_bar(done: int, total: int | None, width: int, frame: int, status: str) -> Text:
     """One block per item when they fit, otherwise a continuous bar. Moves while running."""
-    moving = status in (STARTING, RUNNING)
+    moving = status in _MOVING
     color = _COLORS[status]
     bar = Text()
     if total is None:
@@ -63,8 +67,8 @@ def progress_bar(done: int, total: int | None, width: int, frame: int, status: s
                 bar.append("█" * cell, "green")
             elif index == done and moving:
                 bar.append("".join(_WAVE[(i - frame) % len(_WAVE)] for i in range(cell)), color)
-            elif index == done and status == ERROR:
-                bar.append("▒" * cell, "red")
+            elif index == done and status in (ERROR, WAITING):
+                bar.append("▒" * cell, color)
             else:
                 bar.append("░" * cell, "bright_black")
         return bar
@@ -81,40 +85,77 @@ def progress_bar(done: int, total: int | None, width: int, frame: int, status: s
     return bar
 
 
-def render(job: Job, steps: list[Step], last_line: str, now: float, frame: int, width: int) -> Panel:
+def format_count(step: Step) -> str:
+    if step.total is None:
+        return f"{step.done} done"
+    percent = f"{100 * step.done // step.total}%"
+    return percent if step.percent else f"{step.done}/{step.total}  {percent}"
+
+
+def _title(step: Step) -> str:
+    """Guessed names such as "of 313" only repeat the count, so they are not worth a line."""
+    return "" if re.fullmatch(r"of (\d+|unknown)( \(\w+\))?", step.name) else step.name
+
+
+def _step_rows(step: Step, status: str, current: bool, width: int, frame: int) -> list[Text]:
+    rows = [Text()]
+    if title := _title(step):
+        rows.append(Text(title, "bold" if current else "", no_wrap=True, overflow="ellipsis"))
+    rows.append(progress_bar(step.done, step.total, width, frame, status))
+    line = Text(format_count(step), style="bold", no_wrap=True, overflow="ellipsis")
+    if step.message:
+        line.append(f"  {step.message}", "not bold")
+    return [*rows, line]
+
+
+def render(
+    job: Job, steps: list[Step], pauses: list[Pause], last_line: str, now: float, frame: int, width: int
+) -> Panel:
     color = _COLORS[job.status]
-    spinner = f"{_SPINNER[frame // 2 % len(_SPINNER)]} " if job.active else ""
+    spinner = f"{_SPINNER[frame // 2 % len(_SPINNER)]} " if job.status in _MOVING else ""
     header = Table.grid(expand=True)
     header.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
     header.add_column(justify="right", no_wrap=True)
-    state = Text(f"{spinner}{job.status}", style=f"bold {color}")
+    label = "waiting for you" if job.status == WAITING else job.status
+    state = Text(f"{spinner}{label}", style=f"bold {color}")
     if job.exit_code:
         state.append(f" (exit code {job.exit_code})")
     header.add_row(Text(job.name, style="bold"), state)
     rows: list = [header]
+    if job.status == WAITING and pauses:
+        # Blink between two styles: this is the one state that needs a person.
+        style = f"bold {color}" if frame // 5 % 2 else f"bold reverse {color}"
+        rows += [Text(), Text(f" {pauses[-1].reason or 'the job needs your input'} ", style)]
 
     bar_width = max(10, min(width - 6, 100))
     if not steps and job.active:
         rows += [Text(), progress_bar(0, None, bar_width, frame, job.status), Text("no progress reported yet", "dim")]
-    for index, step in enumerate(steps):
-        current = index == len(steps) - 1
-        status = job.status if current or step.done != step.total else DONE
+    shown = steps[-MAX_BARS:]
+    if hidden := steps[: len(steps) - len(shown)]:
         rows.append(Text())
-        if step.name:
-            rows.append(Text(step.name, "bold" if current else "dim", no_wrap=True, overflow="ellipsis"))
-        rows.append(progress_bar(step.done, step.total, bar_width, frame, status if current else DONE))
-        count = f"{step.done}/{step.total}  {100 * step.done // step.total}%" if step.total else f"{step.done} done"
-        line = Text(count, style="bold", no_wrap=True, overflow="ellipsis")
-        if step.message:
-            line.append(f"  {step.message}", "not bold")
-        rows.append(line)
+        if len(hidden) > MAX_EARLIER:
+            rows.append(Text(f"{len(hidden) - MAX_EARLIER} earlier steps", "dim"))
+        for step in hidden[-MAX_EARLIER:]:
+            style = "green" if step.done == step.total else "dim"
+            rows.append(Text(f"{format_count(step)}  {_title(step) or step.message}", style, no_wrap=True, overflow="ellipsis"))
+    for step in shown:
+        finished = step.done == step.total and step is not shown[-1]
+        rows += _step_rows(step, DONE if finished else job.status, step is shown[-1], bar_width, frame)
+    if shown and job.status == RUNNING and shown[-1].done == shown[-1].total and now - shown[-1].updated_at > 3:
+        # A full bar often is just the preparation; do not look finished while work goes on.
+        rows += [Text(), progress_bar(0, None, bar_width, frame, RUNNING)]
+        rows.append(Text("still working, no further progress reported", "dim"))
 
-    rows += [Text(), Text(f"elapsed  {format_duration(elapsed(job, now))}")]
+    timing = f"elapsed  {format_duration(elapsed(job, now))}"
+    waited = sum((pause.ended_at or now) - pause.started_at for pause in pauses)
+    if waited >= 1:
+        timing += f"  (waited for you {format_duration(waited)})"
+    rows += [Text(), Text(timing)]
     if job.note:
         rows.append(Text(job.note, "red"))
     if last_line:
         rows.append(Text(f"last log {last_line}", "dim", no_wrap=True, overflow="ellipsis"))
-    return Panel(Group(*rows), title=f"etarange #{job.id}", border_style=color, padding=(0, 1))
+    return Panel(Group(*rows), box.SQUARE, title=f"etarange #{job.id}", border_style=color, padding=(0, 1))
 
 
 def read_last_line(path: str) -> str:
@@ -126,25 +167,64 @@ def read_last_line(path: str) -> str:
         return ""
 
 
+class Painter:
+    """Redraws a panel in place.
+
+    rich.Live erases the old frame before drawing the next, which visibly flickers in
+    the classic Windows console. Panel lines always span the full width, so writing
+    over them is enough.
+    """
+
+    def __init__(self, console: Console) -> None:
+        self._console = console
+        self._height = 0
+        self._width = 0
+
+    def __enter__(self) -> Painter:
+        self._write("\x1b[?25l")  # hide the cursor
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._write("\n\x1b[?25h")
+
+    def _write(self, text: str) -> None:
+        self._console.file.write(text)
+        self._console.file.flush()
+
+    def paint(self, panel: Panel) -> None:
+        with self._console.capture() as capture:
+            self._console.print(panel)
+        lines = capture.get().rstrip("\n").split("\n")[: max(1, self._console.height - 1)]
+        start = f"\x1b[{self._height - 1}A\r" if self._height > 1 else "\r"
+        if self._width != self._console.width:
+            start += "\x1b[J"  # resized: the old frame no longer lines up
+        end = "\n\x1b[J\x1b[A" if self._height > len(lines) else ""
+        self._write(start + "\n".join(lines) + end)
+        self._height, self._width = len(lines), self._console.width
+
+
 def watch(store: Store, job: Job, console: Console) -> Job:
     """Follow a job until it ends. Without a terminal, print one snapshot."""
 
     def frame_at(frame: int) -> Panel:
-        return render(job, steps, last_line, time.time(), frame, console.width)
+        return render(job, steps, pauses, last_line, time.time(), frame, console.width)
 
-    job, steps, last_line = reconcile(store, job), store.steps(job.id), read_last_line(job.log_path)
-    if not console.is_terminal:
+    def read(job: Job) -> tuple:
+        job = reconcile(store, job)
+        return job, store.steps(job.id), store.pauses(job.id), read_last_line(job.log_path)
+
+    job, steps, pauses, last_line = read(job)
+    if not console.is_terminal or console.legacy_windows:
         console.print(frame_at(0))
         return job
     console.set_window_title(f"etarange - {job.name}")
-    with Live(frame_at(0), console=console, auto_refresh=False) as live:
+    with Painter(console) as painter:
         frame, next_read = 0, 0.0
         while True:
             if time.monotonic() >= next_read:
-                job = reconcile(store, store.job(job.id))
-                steps, last_line = store.steps(job.id), read_last_line(job.log_path)
+                job, steps, pauses, last_line = read(store.job(job.id))
                 next_read = time.monotonic() + READ_EVERY
-            live.update(frame_at(frame), refresh=True)
+            painter.paint(frame_at(frame))
             if not job.active:
                 return job
             frame += 1
@@ -157,10 +237,7 @@ def job_table(store: Store, jobs: list[Job], now: float) -> Table:
         table.add_column(column, no_wrap=column != "NAME")
     for job in jobs:
         steps = store.steps(job.id)
-        progress = "-"
-        if steps:
-            step = steps[-1]
-            progress = f"{step.done}/{step.total}" if step.total else str(step.done)
+        progress = format_count(steps[-1]) if steps else "-"
         table.add_row(
             str(job.id), Text(job.name), Text(job.status, _COLORS[job.status]), progress, format_duration(elapsed(job, now))
         )

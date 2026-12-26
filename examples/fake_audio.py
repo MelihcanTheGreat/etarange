@@ -1,22 +1,55 @@
-"""Pretend to process audio files, reporting progress in etarange's line format.
+"""Pretend to process audio files, reporting progress in various ways.
 
-usage: python fake_audio.py [FILES] [SECONDS_PER_FILE] [--crash-at N]
+usage: python fake_audio.py [FILES] [SECONDS_PER_FILE] [--style STYLE] [--crash-at N] [--ask-at N]
+
+styles: report   etarange's own line format
+        count    ordinary log lines such as "[3/10] ses_03.wav"
+        percent  "%30 tamamlandı"
+        tqdm     a redrawn progress bar (needs tqdm)
+        unknown  no total
 """
 
 import argparse
+import sys
 import time
 
 parser = argparse.ArgumentParser()
 parser.add_argument("files", nargs="?", type=int, default=10)
 parser.add_argument("seconds", nargs="?", type=float, default=3)
+parser.add_argument("--style", choices=["report", "count", "percent", "tqdm", "unknown"], default="report")
 parser.add_argument("--crash-at", type=int)
+parser.add_argument("--ask-at", type=int, help="pretend to wait for an approval before this file")
+parser.add_argument("--ask-seconds", type=float, default=10)
 args = parser.parse_args()
+
+bar = None
+if args.style == "tqdm":
+    from tqdm import tqdm
+
+    bar = tqdm(total=args.files, desc="ses", file=sys.stdout)
 
 for number in range(1, args.files + 1):
     name = f"ses_{number:02d}.wav"
-    print(f"::etarange:: {number - 1}/{args.files} processing {name}")
+    if args.style == "report":
+        print(f"::etarange:: {number - 1}/{args.files} processing {name}")
+    if number == args.ask_at:
+        print(f"::etarange:: waiting Is {name} good enough to continue?")
+        time.sleep(args.ask_seconds)
+        print("::etarange:: resumed")
     if number == args.crash_at:
         raise RuntimeError(f"cannot decode {name}")
     time.sleep(args.seconds)
-    print(f"finished {name}")
-print(f"::etarange:: {args.files}/{args.files} all files ready")
+    if bar:
+        bar.update(1)
+    elif args.style == "count":
+        print(f"[{number}/{args.files}] {name}")
+    elif args.style == "percent":
+        print(f"%{100 * number // args.files} tamamlandı")
+    elif args.style == "unknown":
+        print(f"::etarange:: {number} {name}")
+    else:
+        print(f"finished {name}")
+if bar:
+    bar.close()
+if args.style == "report":
+    print(f"::etarange:: {args.files}/{args.files} all files ready")

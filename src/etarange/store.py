@@ -10,16 +10,18 @@ from pathlib import Path
 from etarange.progress import Progress
 from etarange.redact import mask_text
 
-STARTING, RUNNING, DONE, ERROR = "starting", "running", "done", "error"
-ACTIVE = (STARTING, RUNNING)
+STARTING, RUNNING, WAITING, DONE, ERROR = "starting", "running", "waiting", "done", "error"
+ACTIVE = (STARTING, RUNNING, WAITING)
+AUTO = "auto"  # source of guessed progress; anything the job reports itself replaces it
 
-_SCHEMA_VERSION = 1
-_SCHEMA = """
+# One script per schema version, applied in order. No semicolons except between statements.
+_MIGRATIONS = [
+    """
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     cwd TEXT NOT NULL,
-    command TEXT NOT NULL,          -- masked, for display only
+    command TEXT NOT NULL,  -- masked, for display only
     status TEXT NOT NULL,
     log_path TEXT NOT NULL,
     created_at REAL NOT NULL,
@@ -51,7 +53,20 @@ CREATE TABLE IF NOT EXISTS samples (
     source TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS samples_by_step ON samples(step_id, at);
-"""
+""",
+    """
+ALTER TABLE steps ADD COLUMN source TEXT NOT NULL DEFAULT 'line';
+ALTER TABLE steps ADD COLUMN percent INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE pauses (
+    id INTEGER PRIMARY KEY,
+    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    ended_at REAL
+);
+CREATE INDEX pauses_by_job ON pauses(job_id, started_at);
+""",
+]
 
 
 @dataclass(frozen=True)
@@ -86,6 +101,14 @@ class Step:
     message: str
     started_at: float
     updated_at: float
+    percent: int = 0
+
+
+@dataclass(frozen=True)
+class Pause:
+    reason: str
+    started_at: float
+    ended_at: float | None
 
 
 class Store:
@@ -95,12 +118,22 @@ class Store:
         self._db = sqlite3.connect(root / "etarange.db", timeout=10, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
-        version = self._db.execute("PRAGMA user_version").fetchone()[0]
-        if version > _SCHEMA_VERSION:
+        if self._version() > len(_MIGRATIONS):
             raise RuntimeError("the job database was written by a newer etarange; please upgrade")
-        if version < _SCHEMA_VERSION:
-            self._db.execute("PRAGMA journal_mode = WAL")
-            self._db.executescript(_SCHEMA + f"PRAGMA user_version = {_SCHEMA_VERSION};")
+        if self._version() < len(_MIGRATIONS):
+            self._migrate()
+
+    def _version(self) -> int:
+        return self._db.execute("PRAGMA user_version").fetchone()[0]
+
+    def _migrate(self) -> None:
+        self._db.execute("PRAGMA journal_mode = WAL")
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            for script in _MIGRATIONS[self._version() :]:  # re-read: another process may have done it
+                for statement in script.split(";"):
+                    self._db.execute(statement)
+            self._db.execute(f"PRAGMA user_version = {len(_MIGRATIONS)}")
 
     def close(self) -> None:
         self._db.close()
@@ -144,25 +177,75 @@ class Store:
 
     def finish(self, job_id: int, status: str, exit_code: int | None, note: str = "", at: float | None = None) -> None:
         """Record the end once; whoever reports it first wins."""
-        self._db.execute(
-            "UPDATE jobs SET status = ?, exit_code = ?, note = ?, ended_at = ? WHERE id = ? AND status IN (?, ?)",
-            (status, exit_code, mask_text(note), at or time.time(), job_id, *ACTIVE),
-        )
+        at = at or time.time()
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._db.execute(
+                "UPDATE jobs SET status = ?, exit_code = ?, note = ?, ended_at = ? WHERE id = ? AND status IN (?, ?, ?)",
+                (status, exit_code, mask_text(note), at, job_id, *ACTIVE),
+            )
+            self._end_pause(job_id, at)
 
-    # --- progress ---
+    # --- waiting for the user ---
 
-    def record(self, job_id: int, progress: Progress, source: str) -> None:
+    def set_waiting(self, job_id: int, reason: str) -> None:
         now = time.time()
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
+            changed = self._db.execute(
+                "UPDATE jobs SET status = ? WHERE id = ? AND status IN (?, ?)", (WAITING, job_id, RUNNING, WAITING)
+            ).rowcount
+            if changed:
+                self._end_pause(job_id, now)
+                self._db.execute(
+                    "INSERT INTO pauses (job_id, reason, started_at) VALUES (?, ?, ?)", (job_id, mask_text(reason), now)
+                )
+
+    def resume(self, job_id: int) -> None:
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._resume(job_id, time.time())
+
+    def _resume(self, job_id: int, at: float) -> None:
+        self._db.execute("UPDATE jobs SET status = ? WHERE id = ? AND status = ?", (RUNNING, job_id, WAITING))
+        self._end_pause(job_id, at)
+
+    def _end_pause(self, job_id: int, at: float) -> None:
+        self._db.execute(
+            "UPDATE pauses SET ended_at = max(started_at, ?) WHERE job_id = ? AND ended_at IS NULL", (at, job_id)
+        )
+
+    def pauses(self, job_id: int) -> list[Pause]:
+        rows = self._db.execute(
+            "SELECT reason, started_at, ended_at FROM pauses WHERE job_id = ? ORDER BY id", (job_id,)
+        )
+        return [Pause(**row) for row in rows]
+
+    # --- progress ---
+
+    def record(self, job_id: int, progress: Progress, source: str, at: float | None = None) -> None:
+        now = at or time.time()
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if source == AUTO:
+                reported = "SELECT 1 FROM steps WHERE job_id = ? AND source != ?"
+                if self._db.execute(reported, (job_id, AUTO)).fetchone():
+                    return
+            else:
+                self._db.execute("DELETE FROM steps WHERE job_id = ? AND source = ?", (job_id, AUTO))
+                self._resume(job_id, now)
             step_id = self._db.execute(
-                """INSERT INTO steps (job_id, name, done, total, message, started_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO steps (job_id, name, done, total, message, started_at, updated_at, source, percent)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT (job_id, name) DO UPDATE SET
                        done = excluded.done, total = excluded.total,
-                       message = excluded.message, updated_at = excluded.updated_at
+                       message = excluded.message, updated_at = excluded.updated_at,
+                       source = excluded.source, percent = excluded.percent
                    RETURNING id""",
-                (job_id, progress.step, progress.done, progress.total, mask_text(progress.message), now, now),
+                (
+                    job_id, progress.step, progress.done, progress.total, mask_text(progress.message),
+                    now, now, source, progress.percent,
+                ),  # fmt: skip
             ).fetchone()[0]
             self._db.execute(
                 "INSERT INTO samples (step_id, at, done, total, source) VALUES (?, ?, ?, ?, ?)",
@@ -171,6 +254,7 @@ class Store:
 
     def steps(self, job_id: int) -> list[Step]:
         rows = self._db.execute(
-            "SELECT name, done, total, message, started_at, updated_at FROM steps WHERE job_id = ? ORDER BY id", (job_id,)
+            "SELECT name, done, total, message, started_at, updated_at, percent FROM steps WHERE job_id = ? ORDER BY id",
+            (job_id,),
         )
         return [Step(**row) for row in rows]

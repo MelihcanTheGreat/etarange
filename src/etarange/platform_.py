@@ -118,7 +118,17 @@ if IS_WINDOWS:
     _k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
 
     _k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    _k32.GetStdHandle.argtypes = [wintypes.DWORD]
+    _k32.GetStdHandle.restype = wintypes.HANDLE
+    _k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     _CREATE_SUSPENDED = 0x4
+
+    def enable_ansi() -> None:
+        """Let the classic console understand escape sequences; it starts with them off."""
+        handle, mode = _k32.GetStdHandle(-11 & 0xFFFFFFFF), wintypes.DWORD()
+        if _k32.GetConsoleMode(handle, ctypes.byref(mode)):
+            _k32.SetConsoleMode(handle, mode.value | 0x4)
 
     def _in_job(process_handle: int) -> bool:
         result = wintypes.BOOL()
@@ -183,6 +193,9 @@ else:
 
 
 if not IS_WINDOWS:
+
+    def enable_ansi() -> None:
+        pass
 
     def dies_with_session() -> bool:
         return False

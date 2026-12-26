@@ -6,13 +6,16 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from etarange import platform_
-from etarange.progress import LineSplitter, Progress, parse_line
-from etarange.store import DONE, ERROR, Store
+from etarange.detect import Detector
+from etarange.progress import LineSplitter, Progress, Waiting, parse_line
+from etarange.store import AUTO, DONE, ERROR, Store
 
 POLL_SECONDS = 0.25
+READ_BYTES = 1 << 20
 
 
 def child_environment(job_id: int) -> dict[str, str]:
@@ -22,6 +25,52 @@ def child_environment(job_id: int) -> dict[str, str]:
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     return env
+
+
+class Recorder:
+    """Turns output lines into records, keeping only the newest state per step and poll."""
+
+    def __init__(self, store: Store, job_id: int) -> None:
+        self._store, self._job_id = store, job_id
+        self._detector: Detector | None = Detector()
+        self._latest: dict[str, Progress] = {}
+
+    def consume(self, lines: list[str]) -> None:
+        now = time.time()
+        fresh: dict[str, tuple[float, Progress]] = {}
+        for line in lines:
+            report = parse_line(line)
+            if report is None:
+                if self._detector:
+                    for at, progress in self._detector.feed(line, now):
+                        if at < now:  # evidence gathered earlier keeps its own time
+                            self._save(progress, AUTO, at)
+                        else:
+                            fresh[progress.step] = (at, progress)
+                continue
+            if isinstance(report, Progress):
+                if self._detector:
+                    self._detector = None  # the job counts for itself, so stop guessing
+                    fresh.clear()
+                    self._latest.clear()
+                fresh[report.step] = (now, report)
+                continue
+            self._flush(fresh)
+            if report.active:
+                self._store.set_waiting(self._job_id, report.reason)
+            else:
+                self._store.resume(self._job_id)
+        self._flush(fresh)
+
+    def _flush(self, fresh: dict[str, tuple[float, Progress]]) -> None:
+        for at, progress in fresh.values():
+            self._save(progress, AUTO if self._detector else "line", at)
+        fresh.clear()
+
+    def _save(self, progress: Progress, source: str, at: float) -> None:
+        if self._latest.get(progress.step) != progress:
+            self._store.record(self._job_id, progress, source, at)
+            self._latest[progress.step] = progress
 
 
 def supervise(store: Store, job_id: int, argv: list[str], cwd: str) -> None:
@@ -40,25 +89,27 @@ def supervise(store: Store, job_id: int, argv: list[str], cwd: str) -> None:
     store.set_running(job_id, child.pid, platform_.process_start_token(child.pid))
 
     splitter = LineSplitter(platform_.console_encoding())
-    latest: dict[str, Progress] = {}
-
-    def consume(lines: list[str]) -> None:
-        fresh = {p.step: p for p in map(parse_line, lines) if p}
-        for step, progress in fresh.items():
-            if latest.get(step) != progress:
-                store.record(job_id, progress, "line")
-                latest[step] = progress
-
+    recorder = Recorder(store, job_id)
+    unfinished = ""
     with open(log_path, "rb") as output:
         while True:
             try:
                 code = child.wait(POLL_SECONDS)
             except subprocess.TimeoutExpired:
                 code = None
-            consume(splitter.feed(output.read()))
+            quiet = True
+            while chunk := output.read(READ_BYTES):
+                quiet = False
+                recorder.consume(splitter.feed(chunk))
             if code is not None:
-                consume(splitter.flush())
+                recorder.consume(splitter.flush())
                 break
+            # Trust an unfinished line only after it stayed the same for a whole poll.
+            if quiet and unfinished:
+                recorder.consume([unfinished])
+                unfinished = ""
+            elif not quiet:
+                unfinished = splitter.peek()
     store.finish(job_id, DONE if code == 0 else ERROR, code)
 
 

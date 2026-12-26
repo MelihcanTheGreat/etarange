@@ -6,6 +6,10 @@ Documented line format, one report per line on stdout or stderr:
     ::etarange:: 5/10 processing intro.wav
     ::etarange:: [Convert] 5/10 processing intro.wav
     ::etarange:: 5                      (total unknown)
+    ::etarange:: waiting Approve the storyboard?
+    ::etarange:: resumed
+
+Any later count also ends the waiting state.
 """
 
 from __future__ import annotations
@@ -15,9 +19,11 @@ from dataclasses import dataclass
 
 _COUNT = re.compile(r"(\d{1,12})(?:/(\d{1,12}))?")
 _REPORT = re.compile(rf"^\s*::etarange::\s+(?:\[([^\]]+)\]\s+)?{_COUNT.pattern}(?:\s+(.*\S))?\s*$")
+_WAIT = re.compile(r"^\s*::etarange::\s+(waiting|resumed)(?:\s+(.*\S))?\s*$")
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-_BREAK = re.compile(rb"[\r\n]+")
+# tqdm leaves its line open, so a report printed next ends up glued to the bar.
+_BREAK = re.compile(rb"[\r\n]+|(?<=[^\s\"'`(])(?=::etarange::\s)")
 _MAX_PENDING = 64 * 1024
 
 
@@ -27,6 +33,15 @@ class Progress:
     total: int | None = None
     step: str = ""
     message: str = ""
+    percent: bool = False  # done and total are a bare percentage, not a number of items
+
+
+@dataclass(frozen=True)
+class Waiting:
+    """The job needs the user; reason is empty when it stops waiting."""
+
+    active: bool
+    reason: str = ""
 
 
 def parse_count(text: str) -> tuple[int, int | None] | None:
@@ -40,7 +55,9 @@ def parse_count(text: str) -> tuple[int, int | None] | None:
     return done, total
 
 
-def parse_line(line: str) -> Progress | None:
+def parse_line(line: str) -> Progress | Waiting | None:
+    if match := _WAIT.match(line):
+        return Waiting(match[1] == "waiting", match[2] or "")
     match = _REPORT.match(line)
     if not match:
         return None
@@ -74,6 +91,10 @@ class LineSplitter:
         *complete, self._pending = _BREAK.split(self._pending + chunk)
         self._pending = self._pending[-_MAX_PENDING:]
         return [clean(decode(raw, self._fallback)) for raw in complete if raw]
+
+    def peek(self) -> str:
+        """The unfinished last line. tqdm ends a line only when it draws the next one."""
+        return clean(decode(self._pending, self._fallback))
 
     def flush(self) -> list[str]:
         return self.feed(b"\n")
