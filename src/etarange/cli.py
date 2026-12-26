@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import shutil
 import sys
@@ -12,9 +13,10 @@ from pathlib import Path
 from rich.console import Console
 
 from etarange import platform_, ui
+from etarange.evaluate import check_job, summarize
 from etarange.launcher import launch, module_args, reconcile
 from etarange.progress import Progress, parse_count
-from etarange.store import ERROR, Job, Store
+from etarange.store import DONE, ERROR, Job, Store
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -36,6 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
     logs = commands.add_parser("logs", help="print a job's output")
     logs.add_argument("id", type=int)
     logs.add_argument("--path", action="store_true", help="print only the log file's location")
+
+    evaluate = commands.add_parser("eval", help="replay finished jobs and score the time estimates")
+    evaluate.add_argument("--name", help="only jobs with this name")
 
     update = commands.add_parser("update", help="report progress from inside a running job")
     update.add_argument("count", metavar="DONE[/TOTAL]", nargs="?")
@@ -110,6 +115,30 @@ def cmd_logs(args: argparse.Namespace, store: Store) -> int:
     return 0
 
 
+MIN_EVAL_SECONDS = 10.0
+
+
+def cmd_eval(args: argparse.Namespace, store: Store) -> int:
+    finished = [job for job in store.jobs() if job.status == DONE and args.name in (None, job.name)]
+    results, short = [], 0
+    for job in finished:
+        run = store.timeline(job, job.ended_at)
+        if run.elapsed < MIN_EVAL_SECONDS:
+            short += 1
+            continue
+        # Only what was known back then: earlier runs, and reports up to each checkpoint.
+        results.append(check_job(run, store.history(job)))
+    report = summarize(results)
+    skipped = f", {short} shorter than {MIN_EVAL_SECONDS:.0f} s skipped" if short else ""
+    print(f"{report.jobs} finished jobs replayed at 10%, 20% ... 90% of their real duration{skipped}")
+    if not report.jobs_with_range:
+        print("No job had enough information for a range yet.")
+        return 0
+    print()
+    Console().print(ui.eval_table(report))
+    return 0
+
+
 def cmd_update(args: argparse.Namespace, store: Store) -> int:
     if args.count is None and args.waiting is None and not args.resume:
         return fail("nothing to report; give DONE/TOTAL, --waiting REASON or --resume")
@@ -137,6 +166,19 @@ def cmd_update(args: argparse.Namespace, store: Store) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        code = _main(argv)
+        sys.stdout.flush()
+        return code
+    except OSError as error:
+        # The reader went away, as in "etarange list | head -1". Windows reports EINVAL.
+        if sys.stdout.isatty() or error.errno not in (errno.EPIPE, errno.EINVAL):
+            raise
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
+
+
+def _main(argv: list[str] | None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     for stream in (sys.stdout, sys.stderr):
         if not stream.isatty() and hasattr(stream, "reconfigure"):
@@ -156,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_watch(args, store)
         if args.command == "logs":
             return cmd_logs(args, store)
+        if args.command == "eval":
+            return cmd_eval(args, store)
         if args.command == "update":
             return cmd_update(args, store)
         jobs = [reconcile(store, job) for job in store.jobs()]

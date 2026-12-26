@@ -1,6 +1,6 @@
 """Pretend to process audio files, reporting progress in various ways.
 
-usage: python fake_audio.py [FILES] [SECONDS_PER_FILE] [--style STYLE] [--crash-at N] [--ask-at N]
+usage: python fake_audio.py [FILES] [SECONDS_PER_FILE] [--style STYLE] [--crash-at N] [--ask-at N] [--slow-start]
 
 styles: report   etarange's own line format
         count    ordinary log lines such as "[3/10] ses_03.wav"
@@ -20,7 +20,12 @@ parser.add_argument("--style", choices=["report", "count", "percent", "tqdm", "u
 parser.add_argument("--crash-at", type=int)
 parser.add_argument("--ask-at", type=int, help="pretend to wait for an approval before this file")
 parser.add_argument("--ask-seconds", type=float, default=10)
+parser.add_argument("--slow-start", action="store_true", help="load a model first, then speed up gradually")
 args = parser.parse_args()
+
+if args.slow_start:
+    print("loading model")
+    time.sleep(3 * args.seconds)
 
 bar = None
 if args.style == "tqdm":
@@ -38,7 +43,7 @@ for number in range(1, args.files + 1):
         print("::etarange:: resumed")
     if number == args.crash_at:
         raise RuntimeError(f"cannot decode {name}")
-    time.sleep(args.seconds)
+    time.sleep(args.seconds * (1 + 1.5 / number**2 if args.slow_start else 1))
     if bar:
         bar.update(1)
     elif args.style == "count":

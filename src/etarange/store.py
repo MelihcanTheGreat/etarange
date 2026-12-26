@@ -7,11 +7,16 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from etarange.estimator import Point, Timeline, Track, active_seconds, thinned
 from etarange.progress import Progress
 from etarange.redact import mask_text
 
 STARTING, RUNNING, WAITING, DONE, ERROR = "starting", "running", "waiting", "done", "error"
 ACTIVE = (STARTING, RUNNING, WAITING)
+USER, SLEEP = "user", "sleep"  # kinds of pauses
+HISTORY_RUNS = 10
+# Sample spacing as a share of the step's age: precise early on, bounded for week-long jobs.
+SAMPLE_SPACING = 0.002
 AUTO = "auto"  # source of guessed progress; anything the job reports itself replaces it
 
 # One script per schema version, applied in order. No semicolons except between statements.
@@ -66,6 +71,10 @@ CREATE TABLE pauses (
 );
 CREATE INDEX pauses_by_job ON pauses(job_id, started_at);
 """,
+    """
+ALTER TABLE pauses ADD COLUMN kind TEXT NOT NULL DEFAULT 'user';
+CREATE INDEX jobs_by_key ON jobs(name, cwd);
+""",
 ]
 
 
@@ -109,6 +118,7 @@ class Pause:
     reason: str
     started_at: float
     ended_at: float | None
+    kind: str = USER
 
 
 class Store:
@@ -215,9 +225,15 @@ class Store:
             "UPDATE pauses SET ended_at = max(started_at, ?) WHERE job_id = ? AND ended_at IS NULL", (at, job_id)
         )
 
+    def add_sleep(self, job_id: int, started_at: float, ended_at: float) -> None:
+        self._db.execute(
+            "INSERT INTO pauses (job_id, reason, started_at, ended_at, kind) VALUES (?, '', ?, ?, ?)",
+            (job_id, started_at, ended_at, SLEEP),
+        )
+
     def pauses(self, job_id: int) -> list[Pause]:
         rows = self._db.execute(
-            "SELECT reason, started_at, ended_at FROM pauses WHERE job_id = ? ORDER BY id", (job_id,)
+            "SELECT reason, started_at, ended_at, kind FROM pauses WHERE job_id = ? ORDER BY id", (job_id,)
         )
         return [Pause(**row) for row in rows]
 
@@ -234,19 +250,25 @@ class Store:
             else:
                 self._db.execute("DELETE FROM steps WHERE job_id = ? AND source = ?", (job_id, AUTO))
                 self._resume(job_id, now)
-            step_id = self._db.execute(
+            step_id, step_started = self._db.execute(
                 """INSERT INTO steps (job_id, name, done, total, message, started_at, updated_at, source, percent)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT (job_id, name) DO UPDATE SET
                        done = excluded.done, total = excluded.total,
                        message = excluded.message, updated_at = excluded.updated_at,
                        source = excluded.source, percent = excluded.percent
-                   RETURNING id""",
+                   RETURNING id, started_at""",
                 (
                     job_id, progress.step, progress.done, progress.total, mask_text(progress.message),
                     now, now, source, progress.percent,
                 ),  # fmt: skip
-            ).fetchone()[0]
+            ).fetchone()
+            last = self._db.execute(
+                "SELECT at, done, total FROM samples WHERE step_id = ? ORDER BY id DESC LIMIT 1", (step_id,)
+            ).fetchone()
+            dense = last and now - last["at"] < SAMPLE_SPACING * (now - step_started)
+            if dense and progress.done >= last["done"] and progress.total == last["total"]:
+                return  # the step itself is up to date, only the fine-grained trace is thinned
             self._db.execute(
                 "INSERT INTO samples (step_id, at, done, total, source) VALUES (?, ?, ?, ?, ?)",
                 (step_id, now, progress.done, progress.total, source),
@@ -258,3 +280,42 @@ class Store:
             (job_id,),
         )
         return [Step(**row) for row in rows]
+
+    # --- input for the estimator ---
+
+    def timeline(self, job: Job, now: float) -> Timeline:
+        """The job's progress in active seconds, up to now or its end."""
+        start = job.started_at or job.created_at
+        pauses = [(pause.started_at, pause.ended_at) for pause in self.pauses(job.id)]
+
+        def active(at: float) -> float:
+            return active_seconds(start, at, pauses)
+
+        points: dict[int, list[Point]] = {}
+        rows = self._db.execute(
+            """SELECT step_id, at, samples.done, samples.total FROM samples JOIN steps ON steps.id = step_id
+               WHERE job_id = ? ORDER BY samples.id""",
+            (job.id,),
+        )
+        for step_id, at, done, total in rows:
+            points.setdefault(step_id, []).append(Point(active(at), done, total))
+        tracks = []
+        for step in self._db.execute("SELECT * FROM steps WHERE job_id = ? ORDER BY id", (job.id,)):
+            track = points.get(step["id"], [])
+            newest = Point(active(step["updated_at"]), step["done"], step["total"])
+            if not track or track[-1][1:] != newest[1:]:
+                track.append(newest)  # its sample was thinned out
+            tracks.append(Track(step["name"], tuple(track)))
+        return Timeline(active(job.ended_at or now), tuple(tracks))
+
+    def earlier_runs(self, job: Job) -> list[Job]:
+        """Successful runs of the same job, that is, same name and folder, newest first."""
+        rows = self._db.execute(
+            """SELECT * FROM jobs WHERE name = ? AND cwd = ? AND id < ? AND status = ? AND ended_at <= ?
+               ORDER BY id DESC LIMIT ?""",
+            (job.name, job.cwd, job.id, DONE, job.started_at or job.created_at, HISTORY_RUNS),
+        )
+        return [Job(**row) for row in rows]
+
+    def history(self, job: Job) -> list[Timeline]:
+        return [thinned(self.timeline(past, past.ended_at)) for past in self.earlier_runs(job)]

@@ -12,10 +12,12 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from etarange.estimator import Estimate, estimate, rounded
+from etarange.evaluate import TARGET, Report
 from etarange.launcher import reconcile
 from etarange.platform_ import console_encoding
 from etarange.progress import last_visible_line
-from etarange.store import DONE, ERROR, RUNNING, STARTING, WAITING, Job, Pause, Step, Store
+from etarange.store import DONE, ERROR, RUNNING, STARTING, USER, WAITING, Job, Pause, Step, Store
 
 FPS = 10
 READ_EVERY = 0.4
@@ -36,6 +38,27 @@ def format_duration(seconds: float) -> str:
     if hours:
         return f"{hours}h {minutes:02d}m"
     return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
+
+
+def format_range(low: float, high: float) -> str:
+    """'14-23 min', '40-50 s', '1h 50m - 2h 20m'."""
+    first, last = rounded(low, high)
+    if last >= 3600:
+        return f"{format_duration(first)} - {format_duration(last)}" if first else f"under {format_duration(last)}"
+    unit, name = (1, "s") if last < 120 else (60, "min")
+    return f"{first // unit}-{last // unit} {name}" if first else f"under {last // unit} {name}"
+
+
+def format_left(guess: Estimate | None, steps: list[Step]) -> str:
+    """The remaining time, or why there is none. Empty when nothing is known at all."""
+    if guess:
+        scope = "" if guess.whole_job else " for this step"
+        source = f"  (with {guess.runs} earlier run{'s' * (guess.runs > 1)})" if guess.runs else ""
+        return format_range(guess.low, guess.high) + scope + source
+    unfinished = [step for step in steps if step.total and step.done < step.total]
+    if not unfinished:
+        return ""
+    return "too early to estimate" if unfinished[-1].done < 5 else "too uncertain to estimate"
 
 
 def elapsed(job: Job, now: float) -> float:
@@ -109,7 +132,7 @@ def _step_rows(step: Step, status: str, current: bool, width: int, frame: int) -
 
 
 def render(
-    job: Job, steps: list[Step], pauses: list[Pause], last_line: str, now: float, frame: int, width: int
+    job: Job, steps: list[Step], pauses: list[Pause], last_line: str, now: float, frame: int, width: int, left: str = ""
 ) -> Panel:
     color = _COLORS[job.status]
     spinner = f"{_SPINNER[frame // 2 % len(_SPINNER)]} " if job.status in _MOVING else ""
@@ -147,10 +170,12 @@ def render(
         rows.append(Text("still working, no further progress reported", "dim"))
 
     timing = f"elapsed  {format_duration(elapsed(job, now))}"
-    waited = sum((pause.ended_at or now) - pause.started_at for pause in pauses)
+    waited = sum((pause.ended_at or now) - pause.started_at for pause in pauses if pause.kind == USER)
     if waited >= 1:
         timing += f"  (waited for you {format_duration(waited)})"
     rows += [Text(), Text(timing)]
+    if left and job.active:
+        rows.append(Text.assemble("left     ", (left, "dim" if left.startswith("too") else "bold")))
     if job.note:
         rows.append(Text(job.note, "red"))
     if last_line:
@@ -207,13 +232,16 @@ def watch(store: Store, job: Job, console: Console) -> Job:
     """Follow a job until it ends. Without a terminal, print one snapshot."""
 
     def frame_at(frame: int) -> Panel:
-        return render(job, steps, pauses, last_line, time.time(), frame, console.width)
+        return render(job, steps, pauses, last_line, time.time(), frame, console.width, left)
 
     def read(job: Job) -> tuple:
         job = reconcile(store, job)
-        return job, store.steps(job.id), store.pauses(job.id), read_last_line(job.log_path)
+        steps = store.steps(job.id)
+        left = format_left(estimate(store.timeline(job, time.time()), history), steps) if job.active else ""
+        return job, steps, store.pauses(job.id), read_last_line(job.log_path), left
 
-    job, steps, pauses, last_line = read(job)
+    history = store.history(job)
+    job, steps, pauses, last_line, left = read(job)
     if not console.is_terminal or console.legacy_windows:
         console.print(frame_at(0))
         return job
@@ -222,7 +250,7 @@ def watch(store: Store, job: Job, console: Console) -> Job:
         frame, next_read = 0, 0.0
         while True:
             if time.monotonic() >= next_read:
-                job, steps, pauses, last_line = read(store.job(job.id))
+                job, steps, pauses, last_line, left = read(store.job(job.id))
                 next_read = time.monotonic() + READ_EVERY
             painter.paint(frame_at(frame))
             if not job.active:
@@ -233,12 +261,44 @@ def watch(store: Store, job: Job, console: Console) -> Job:
 
 def job_table(store: Store, jobs: list[Job], now: float) -> Table:
     table = Table(box=None, pad_edge=False, header_style="bold")
-    for column in ("ID", "NAME", "STATUS", "PROGRESS", "ELAPSED"):
+    for column in ("ID", "NAME", "STATUS", "PROGRESS", "ELAPSED", "LEFT"):
         table.add_column(column, no_wrap=column != "NAME")
     for job in jobs:
         steps = store.steps(job.id)
         progress = format_count(steps[-1]) if steps else "-"
-        table.add_row(
-            str(job.id), Text(job.name), Text(job.status, _COLORS[job.status]), progress, format_duration(elapsed(job, now))
-        )
+        left = ""
+        if job.active:
+            left = format_left(estimate(store.timeline(job, now), store.history(job)), steps)
+        status = Text(job.status, _COLORS[job.status])
+        table.add_row(str(job.id), Text(job.name), status, progress, format_duration(elapsed(job, now)), left)
     return table
+
+
+def eval_table(report: Report) -> Group:
+    """Scores of the ranges, next to the usual elapsed / done * remaining."""
+    table = Table(box=None, pad_edge=False, header_style="bold")
+    table.add_column("")
+    table.add_column("ETARANGE", justify="right")
+    table.add_column("SIMPLE AVERAGE", justify="right")
+    table.add_row("real end inside the range", f"{report.coverage:.0%}", "gives no range")
+    table.add_row("  the same before rounding", f"{report.raw_coverage:.0%}", "")
+    if report.compared:
+        table.add_row("mean error, % of job time", f"{report.error_compared:.1%}", f"{report.simple_error:.1%}")
+    table.add_row("mean range width, % of job time", f"{report.width:.0%}", "")
+    table.add_row("typical range, high / low", f"{report.factor:.1f}x", "")
+    table.add_row("moments with a range", f"{report.shown:.0%}", "")
+
+    verdicts = []
+    if report.coverage < TARGET - 0.05:
+        verdicts.append(Text(f"Target missed: ranges should hold the real end about {TARGET:.0%} of the time.", "red"))
+    elif report.coverage > TARGET + 0.15:
+        verdicts.append(Text("Ranges are safer than intended; they could be narrower.", "yellow"))
+    else:
+        verdicts.append(Text(f"On target: about {TARGET:.0%} of real ends should fall inside.", "green"))
+    if report.compared:
+        better = report.error_compared < report.simple_error
+        text = "More accurate than the simple average." if better else "NOT more accurate than the simple average."
+        verdicts.append(Text(text, "green" if better else "red"))
+    if report.jobs_with_range < 20:
+        verdicts.append(Text(f"Only {report.jobs_with_range} jobs so far: treat these numbers as a rough hint.", "yellow"))
+    return Group(table, Text(), *verdicts)

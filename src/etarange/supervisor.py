@@ -16,6 +16,7 @@ from etarange.store import AUTO, DONE, ERROR, Store
 
 POLL_SECONDS = 0.25
 READ_BYTES = 1 << 20
+SLEEP_GAP = 30.0  # we wake up every poll, so a gap this long means the computer slept
 
 
 def child_environment(job_id: int) -> dict[str, str]:
@@ -91,12 +92,16 @@ def supervise(store: Store, job_id: int, argv: list[str], cwd: str) -> None:
     splitter = LineSplitter(platform_.console_encoding())
     recorder = Recorder(store, job_id)
     unfinished = ""
+    awake_at = time.time()
     with open(log_path, "rb") as output:
         while True:
             try:
                 code = child.wait(POLL_SECONDS)
             except subprocess.TimeoutExpired:
                 code = None
+            if time.time() - awake_at > SLEEP_GAP:
+                store.add_sleep(job_id, awake_at, time.time())
+            awake_at = time.time()
             quiet = True
             while chunk := output.read(READ_BYTES):
                 quiet = False
