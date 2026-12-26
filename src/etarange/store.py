@@ -1,0 +1,176 @@
+"""SQLite records of jobs, their steps and every progress sample."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from etarange.progress import Progress
+from etarange.redact import mask_text
+
+STARTING, RUNNING, DONE, ERROR = "starting", "running", "done", "error"
+ACTIVE = (STARTING, RUNNING)
+
+_SCHEMA_VERSION = 1
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    command TEXT NOT NULL,          -- masked, for display only
+    status TEXT NOT NULL,
+    log_path TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    started_at REAL,
+    ended_at REAL,
+    exit_code INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    supervisor_pid INTEGER, supervisor_token TEXT,
+    session_bound INTEGER NOT NULL DEFAULT 0,  -- may be killed with the launching session
+    child_pid INTEGER, child_token TEXT
+);
+CREATE TABLE IF NOT EXISTS steps (
+    id INTEGER PRIMARY KEY,
+    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    done INTEGER NOT NULL,
+    total INTEGER,
+    message TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE (job_id, name)
+);
+CREATE TABLE IF NOT EXISTS samples (
+    id INTEGER PRIMARY KEY,
+    step_id INTEGER NOT NULL REFERENCES steps(id) ON DELETE CASCADE,
+    at REAL NOT NULL,
+    done INTEGER NOT NULL,
+    total INTEGER,
+    source TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS samples_by_step ON samples(step_id, at);
+"""
+
+
+@dataclass(frozen=True)
+class Job:
+    id: int
+    name: str
+    cwd: str
+    command: str
+    status: str
+    log_path: str
+    created_at: float
+    started_at: float | None
+    ended_at: float | None
+    exit_code: int | None
+    note: str
+    supervisor_pid: int | None
+    supervisor_token: str | None
+    session_bound: int
+    child_pid: int | None
+    child_token: str | None
+
+    @property
+    def active(self) -> bool:
+        return self.status in ACTIVE
+
+
+@dataclass(frozen=True)
+class Step:
+    name: str
+    done: int
+    total: int | None
+    message: str
+    started_at: float
+    updated_at: float
+
+
+class Store:
+    def __init__(self, root: Path) -> None:
+        self.logs = root / "logs"
+        self.logs.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(root / "etarange.db", timeout=10, isolation_level=None)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA foreign_keys = ON")
+        version = self._db.execute("PRAGMA user_version").fetchone()[0]
+        if version > _SCHEMA_VERSION:
+            raise RuntimeError("the job database was written by a newer etarange; please upgrade")
+        if version < _SCHEMA_VERSION:
+            self._db.execute("PRAGMA journal_mode = WAL")
+            self._db.executescript(_SCHEMA + f"PRAGMA user_version = {_SCHEMA_VERSION};")
+
+    def close(self) -> None:
+        self._db.close()
+
+    # --- jobs ---
+
+    def create_job(self, name: str, cwd: str, command: str) -> Job:
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            job_id = self._db.execute(
+                "INSERT INTO jobs (name, cwd, command, status, log_path, created_at) VALUES (?, ?, ?, ?, '', ?)",
+                (name, cwd, command, STARTING, time.time()),
+            ).lastrowid
+            path = self.logs / f"{job_id}.log"
+            self._db.execute("UPDATE jobs SET log_path = ? WHERE id = ?", (str(path), job_id))
+        path.touch()
+        return self.job(job_id)
+
+    def job(self, job_id: int) -> Job | None:
+        row = self._db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return Job(**row) if row else None
+
+    def jobs(self) -> list[Job]:
+        return [Job(**row) for row in self._db.execute("SELECT * FROM jobs ORDER BY id DESC")]
+
+    def latest_job(self) -> Job | None:
+        row = self._db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 1").fetchone()
+        return Job(**row) if row else None
+
+    def set_supervisor(self, job_id: int, pid: int, token: str | None, session_bound: bool) -> None:
+        self._db.execute(
+            "UPDATE jobs SET supervisor_pid = ?, supervisor_token = ?, session_bound = ? WHERE id = ?",
+            (pid, token, session_bound, job_id),
+        )
+
+    def set_running(self, job_id: int, pid: int, token: str | None) -> None:
+        self._db.execute(
+            "UPDATE jobs SET status = ?, started_at = ?, child_pid = ?, child_token = ? WHERE id = ?",
+            (RUNNING, time.time(), pid, token, job_id),
+        )
+
+    def finish(self, job_id: int, status: str, exit_code: int | None, note: str = "", at: float | None = None) -> None:
+        """Record the end once; whoever reports it first wins."""
+        self._db.execute(
+            "UPDATE jobs SET status = ?, exit_code = ?, note = ?, ended_at = ? WHERE id = ? AND status IN (?, ?)",
+            (status, exit_code, mask_text(note), at or time.time(), job_id, *ACTIVE),
+        )
+
+    # --- progress ---
+
+    def record(self, job_id: int, progress: Progress, source: str) -> None:
+        now = time.time()
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            step_id = self._db.execute(
+                """INSERT INTO steps (job_id, name, done, total, message, started_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (job_id, name) DO UPDATE SET
+                       done = excluded.done, total = excluded.total,
+                       message = excluded.message, updated_at = excluded.updated_at
+                   RETURNING id""",
+                (job_id, progress.step, progress.done, progress.total, mask_text(progress.message), now, now),
+            ).fetchone()[0]
+            self._db.execute(
+                "INSERT INTO samples (step_id, at, done, total, source) VALUES (?, ?, ?, ?, ?)",
+                (step_id, now, progress.done, progress.total, source),
+            )
+
+    def steps(self, job_id: int) -> list[Step]:
+        rows = self._db.execute(
+            "SELECT name, done, total, message, started_at, updated_at FROM steps WHERE job_id = ? ORDER BY id", (job_id,)
+        )
+        return [Step(**row) for row in rows]

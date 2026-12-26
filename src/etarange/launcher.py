@@ -1,0 +1,66 @@
+"""Start jobs through a detached supervisor and notice when one has vanished."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from etarange import platform_
+from etarange.redact import mask_command, mask_text
+from etarange.store import ERROR, STARTING, Job, Store
+
+START_TIMEOUT = 20.0
+
+
+def module_args(*args: str) -> list[str]:
+    # -P keeps files in the user's folder from shadowing our imports.
+    return ["-P", "-m", *args]
+
+
+def launch(store: Store, root: Path, name: str, argv: list[str]) -> Job:
+    argv = platform_.resolve_command(argv)
+    cwd = os.getcwd()
+    job = store.create_job(mask_text(name), cwd, subprocess.list2cmdline(mask_command(argv)))
+    try:
+        process = platform_.spawn_detached(module_args("etarange.supervisor", str(root), str(job.id)), cwd=root)
+        # Sent over a pipe: the unmasked command never reaches the disk or our own command line.
+        with process.stdin:
+            process.stdin.write(json.dumps({"argv": argv, "cwd": cwd}).encode("ascii"))
+    except OSError as error:
+        store.finish(job.id, ERROR, None, f"could not start the supervisor: {error}")
+        return store.job(job.id)
+
+    deadline = time.monotonic() + START_TIMEOUT
+    while (job := store.job(job.id)).status == STARTING:
+        exited = process.poll() is not None
+        if exited or time.monotonic() > deadline:
+            job = store.job(job.id)
+            if job.status == STARTING and exited:
+                store.finish(job.id, ERROR, None, f"the supervisor exited early (code {process.returncode})")
+                job = store.job(job.id)
+            break
+        time.sleep(0.05)
+    process.returncode = process.returncode or 0  # leaving it running is intended, no ResourceWarning
+    return job
+
+
+def reconcile(store: Store, job: Job) -> Job:
+    """Mark a job as failed if its processes are gone but nobody recorded the end."""
+    if not job.active:
+        return job
+    if job.supervisor_pid is None:
+        if time.time() - job.created_at < START_TIMEOUT * 2:
+            return job
+    elif platform_.is_same_process(job.supervisor_pid, job.supervisor_token) or platform_.is_same_process(
+        job.child_pid, job.child_token
+    ):
+        return job
+    try:
+        last_sign = os.path.getmtime(job.log_path)
+    except OSError:
+        last_sign = time.time()
+    store.finish(job.id, ERROR, None, "ended unexpectedly, exit code unknown (shutdown or killed?)", at=last_sign)
+    return store.job(job.id)
