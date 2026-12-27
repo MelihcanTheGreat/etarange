@@ -19,7 +19,8 @@ etarange run --name "render intro video" -- python render.py --quality high
   commands in a script and run the script.
 - Use the same name in the same folder whenever the same job is repeated. Earlier runs make the time estimate
   much better. Give different jobs different names.
-- Tell the user the job id. A watch window opens by itself; add `--no-window` only if they do not want one.
+- Tell the user the job id. One window shows all jobs: the first job opens it and later ones join it. Add
+  `--no-window` only if the user does not want one.
 - If a warning says the job may be killed with the session, pass it on to the user.
 
 ## Report progress

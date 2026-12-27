@@ -5,17 +5,19 @@ from __future__ import annotations
 import os
 import re
 import time
+from dataclasses import dataclass
 
 from rich import box
 from rich.console import Console, Group, RenderableType
+from rich.padding import Padding
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
 from etarange import platform_
-from etarange.estimator import Estimate, estimate, rounded
+from etarange.estimator import Estimate, Timeline, estimate, rounded
 from etarange.evaluate import TARGET, Report
-from etarange.launcher import reconcile
+from etarange.launcher import reconcile, take_window
 from etarange.platform_ import console_encoding
 from etarange.progress import last_visible_line
 from etarange.store import DONE, ERROR, RUNNING, STALLED, STARTING, STOPPED, USER, WAITING, Job, Pause, Step, Store
@@ -25,6 +27,7 @@ FPS = 10
 READ_EVERY = 0.4
 MAX_BARS = 3
 MAX_EARLIER = 4
+MAX_ENDED = 5
 _TAIL_BYTES = 8192
 
 # Only glyphs that legacy console fonts have.
@@ -217,8 +220,8 @@ class Painter:
     """Redraws a panel in place, on the terminal's alternate screen.
 
     rich.Live erases the old frame before drawing the next, which visibly flickers in
-    the classic Windows console. Panel lines always span the full width, so writing
-    over them is enough. On the normal screen, making the window narrower would wrap
+    the classic Windows console. Lines are padded to the full width, so writing over
+    them is enough. On the normal screen, making the window narrower would wrap
     the old lines and leave debris; the alternate screen is never wrapped.
     """
 
@@ -240,7 +243,7 @@ class Painter:
     def paint(self, content: RenderableType) -> None:
         width, height = self._console.size
         with self._console.capture() as capture:
-            self._console.print(content)
+            self._console.print(Padding(content, 0))  # pads every line
         lines = capture.get().rstrip("\n").split("\n")[:height]
         drawn = (width, height, len(lines))
         # Clear only when something could be left over, to avoid flicker.
@@ -249,47 +252,161 @@ class Painter:
         self._drawn = drawn
 
 
-def watch(store: Store, job: Job, console: Console, hold: bool = False) -> Job:
-    """Follow a job until it ends. Without a terminal, print one snapshot.
+@dataclass(frozen=True)
+class View:
+    """What the screen needs to know about one job."""
 
-    With hold, the result stays on screen until Enter is pressed.
-    """
+    job: Job
+    steps: list[Step]
+    pauses: list[Pause]
+    last_line: str
+    left: str
 
-    def frame_at(frame: int) -> Panel:
-        return render(job, steps, pauses, last_line, time.time(), frame, console.width, left)
+    def panel(self, now: float, frame: int, width: int) -> Panel:
+        return render(self.job, self.steps, self.pauses, self.last_line, now, frame, width, self.left)
 
-    def read(job: Job) -> tuple:
-        job = reconcile(store, job)
-        steps = store.steps(job.id)
-        now, left = time.time(), ""
+
+class Reader:
+    def __init__(self, store: Store) -> None:
+        self._store = store
+        self._histories: dict[int, list[Timeline]] = {}
+
+    def read(self, job: Job) -> View:
+        store, job = self._store, reconcile(self._store, job)
+        steps, left = store.steps(job.id), ""
         if job.active:
-            left = format_left(estimate(store.timeline(job, now), history), steps, now if job.status == RUNNING else None)
-        return job, steps, store.pauses(job.id), read_last_line(job.log_path), left
+            if job.id not in self._histories:
+                self._histories[job.id] = store.history(job)
+            now = time.time()
+            guess = estimate(store.timeline(job, now), self._histories[job.id])
+            left = format_left(guess, steps, now if job.status == RUNNING else None)
+        else:
+            self._histories.pop(job.id, None)
+        return View(job, steps, store.pauses(job.id), read_last_line(job.log_path), left)
 
-    history = store.history(job)
-    job, steps, pauses, last_line, left = read(job)
-    if not console.is_terminal or console.legacy_windows:
-        console.print(frame_at(0))
-        return job
-    title = ""
-    with Painter(console) as painter:
-        frame, next_read = 0, 0.0
-        while True:
-            if time.monotonic() >= next_read:
-                job, steps, pauses, last_line, left = read(store.job(job.id))
-                next_read = time.monotonic() + READ_EVERY
-                if (newest := window_title(job, steps)) != title:
-                    title = newest
-                    console.set_window_title(title)
-            view = frame_at(frame)
-            painter.paint(view if job.active or not hold else Group(view, Text("\nPress Enter to close this window.", "dim")))
-            if not job.active and (not hold or platform_.enter_pressed()):
-                break
-            frame += 1
-            time.sleep(1 / FPS)
-    if not hold:
-        console.print(frame_at(0))  # leave the result in the terminal's history
-    return job
+
+def _can_animate(console: Console) -> bool:
+    return console.is_terminal and not console.legacy_windows
+
+
+def watch(store: Store, job: Job, console: Console) -> None:
+    """Follow one job until it ends. Without a terminal, print one snapshot."""
+    reader = Reader(store)
+    view, frame, title = reader.read(job), 0, ""
+    if _can_animate(console):
+        with Painter(console) as painter:
+            next_read = 0.0
+            while True:
+                if time.monotonic() >= next_read:
+                    view = reader.read(store.job(job.id))
+                    next_read = time.monotonic() + READ_EVERY
+                    if (newest := window_title(view.job, view.steps)) != title:
+                        title = newest
+                        console.set_window_title(title)
+                painter.paint(view.panel(time.time(), frame, console.width))
+                if not view.job.active:
+                    break
+                frame += 1
+                time.sleep(1 / FPS)
+    console.print(view.panel(time.time(), 0, console.width))  # stays in the terminal's history
+
+
+def _small_panel(view: View, frame: int, width: int) -> Panel:
+    """Name, bar and remaining time only, for when several jobs share a small window."""
+    job, step = view.job, view.steps[-1] if view.steps else None
+    color = _COLORS[job.status]
+    header = Table.grid(expand=True)
+    header.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+    header.add_column(justify="right", no_wrap=True)
+    header.add_row(Text(job.name, "bold"), Text(_LABELS.get(job.status, job.status), f"bold {color}"))
+    done, total = (step.done, step.total) if step else (0, None)
+    line = Text(format_count(step) if step else "no progress reported yet", no_wrap=True, overflow="ellipsis")
+    if job.status == WAITING and view.pauses and view.pauses[-1].reason:
+        line = Text(view.pauses[-1].reason, f"bold {color}", no_wrap=True, overflow="ellipsis")
+    elif view.left:
+        line.append(f"  left {view.left}", "dim")
+    bar = progress_bar(done, total, max(10, min(width - 6, 100)), frame, job.status)
+    return Panel(Group(header, bar, line), box.SQUARE, title=f"etarange #{job.id}", border_style=color, padding=(0, 1))
+
+
+def _ended_line(view: View, now: float) -> Text:
+    job = view.job
+    line = Text(no_wrap=True, overflow="ellipsis")
+    line.append(f"  {job.status:<8}", _COLORS[job.status])
+    line.append(f"{job.name}  ")
+    line.append(f"{format_count(view.steps[-1])}  " if view.steps else "", "dim")
+    return line.append(f"{format_duration(elapsed(job, now))}  #{job.id}", "dim")
+
+
+def dashboard(views: list[View], console: Console, now: float, frame: int) -> Group:
+    """All running jobs, or the latest result, and below it what ended before. Never higher than the window."""
+    width, height = console.size
+    active = sorted((v for v in views if v.job.active), key=lambda v: (v.job.status != WAITING, v.job.id))
+    ended = sorted((v for v in views if not v.job.active), key=lambda v: v.job.ended_at, reverse=True)
+    footer: list[RenderableType] = []
+    if not active:
+        active, ended = ended[:1], ended[1:]
+        footer = [Text(), Text("The next job will show up here. Press Enter to close this window.", "dim")]
+
+    def lines(*parts: RenderableType) -> int:
+        return len(console.render_lines(Group(*parts))) if parts else 0
+
+    room = height - lines(*footer)
+    panels = [view.panel(now, frame, width) for view in active]
+    if len(panels) > 1 and lines(*panels) > room:
+        panels = [_small_panel(view, frame, width) for view in active]
+        if lines(*panels) > room:
+            while len(panels) > 1 and lines(*panels) > room - 1:
+                panels.pop()
+            panels.append(Text(f"  {len(active) - len(panels)} more running; see them with: etarange list", "yellow"))
+    room -= lines(*panels) + 2  # an empty line and a heading
+    if ended and room > 0:
+        panels += [Text(), Text("  ended earlier", "dim"), *(_ended_line(view, now) for view in ended[:room])]
+    return Group(*panels, *footer)
+
+
+def dashboard_title(views: list[View]) -> str:
+    active = [view for view in views if view.job.active]
+    if not active:
+        newest = max(views, key=lambda v: v.job.ended_at, default=None)
+        return window_title(newest.job, newest.steps) if newest else "etarange"
+    first = min(active, key=lambda v: (v.job.status != WAITING, v.job.id))
+    return window_title(first.job, first.steps) + (f" (+{len(active) - 1} more)" if len(active) > 1 else "")
+
+
+def shared_window(store: Store, first: Job, console: Console) -> None:
+    """The one window that shows every job. It stays open for later jobs until Enter is pressed."""
+    reader = Reader(store)
+
+    def read() -> list[View]:
+        return [reader.read(job) for job in store.window_jobs(first.created_at, MAX_ENDED + 1)]
+
+    if not _can_animate(console):
+        console.print(dashboard(read(), console, time.time(), 0))
+        return
+    if not take_window(store):
+        return
+    try:
+        with Painter(console) as painter:
+            views, frame, next_read, title = [], 0, 0.0, ""
+            while True:
+                if time.monotonic() >= next_read:
+                    views = read()
+                    next_read = time.monotonic() + READ_EVERY
+                    if (newest := dashboard_title(views)) != title:
+                        title = newest
+                        console.set_window_title(title)
+                painter.paint(dashboard(views, console, time.time(), frame))
+                # Read the keys even while jobs run, so that an early Enter does not close the window later.
+                if platform_.enter_pressed() and not any(view.job.active for view in views):
+                    # A job may be starting right now, believing that this window will show it.
+                    store.release_window(os.getpid())
+                    if not any(job.active for job in store.window_jobs(first.created_at, 0)) or not take_window(store):
+                        return
+                frame += 1
+                time.sleep(1 / FPS)
+    finally:
+        store.release_window(os.getpid())
 
 
 def job_table(store: Store, jobs: list[Job], now: float) -> Table:

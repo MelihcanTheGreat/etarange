@@ -14,7 +14,7 @@ from rich.console import Console
 
 from etarange import platform_, ui
 from etarange.evaluate import check_job, summarize
-from etarange.launcher import launch, module_args, reconcile, stop
+from etarange.launcher import launch, reconcile, show_window, stop
 from etarange.progress import Progress, parse_count
 from etarange.store import DONE, ERROR, STOPPED, Job, Store
 
@@ -27,7 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
         "run", help="start a job in the background", usage='etarange run [--name NAME] [--no-window] [--no-notify] -- COMMAND [ARGS...]'
     )
     run.add_argument("--name", help="display name (default: the script or program name)")
-    run.add_argument("--no-window", action="store_true", help="do not open a watch window")
+    run.add_argument("--no-window", action="store_true", help="do not open the etarange window")
     run.add_argument("--no-notify", action="store_true", help="no desktop notification when it ends or needs you")
 
     watch = commands.add_parser("watch", help="follow a job live; closing it does not stop the job")
@@ -100,10 +100,12 @@ def cmd_run(args: argparse.Namespace, command: list[str], store: Store, root: Pa
             "warning: this session does not let processes leave it, so the job may be killed when the session closes",
             file=sys.stderr,
         )
-    if not args.no_window and not platform_.open_window(
-        [sys.executable, *module_args("etarange", "watch", str(job.id), "--hold")], cwd=root
-    ):
-        print("could not open a window here; use the watch command above", file=sys.stderr)
+    if not args.no_window:
+        opened = show_window(store, root, job)
+        if opened is None:
+            print("window: shown in the etarange window that is already open")
+        elif not opened:
+            print("could not open a window here; use the watch command above", file=sys.stderr)
     return 0
 
 
@@ -112,7 +114,10 @@ def cmd_watch(args: argparse.Namespace, store: Store) -> int:
     console = Console()
     job = find_job(store, args.id)
     try:
-        ui.watch(store, job, console, hold=args.hold)
+        if args.hold:
+            ui.shared_window(store, job, console)
+        else:
+            ui.watch(store, job, console)
     except (KeyboardInterrupt, EOFError):
         if store.job(job.id).active:
             console.print(f"Stopped watching. Job {job.id} keeps running.")

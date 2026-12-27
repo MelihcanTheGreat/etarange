@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -17,6 +18,7 @@ ACTIVE = (STARTING, RUNNING, WAITING, STALLED)
 USER, SLEEP = "user", "sleep"  # kinds of pauses
 HISTORY_RUNS = 10
 OPEN_ATTEMPTS = 8
+WINDOW_OPENS_WITHIN = 15.0  # seconds a new window has to report in
 # Sample spacing as a share of the step's age: precise early on, bounded for week-long jobs.
 SAMPLE_SPACING = 0.002
 AUTO = "auto"  # source of guessed progress; anything the job reports itself replaces it
@@ -80,6 +82,13 @@ CREATE INDEX jobs_by_key ON jobs(name, cwd);
     """
 ALTER TABLE jobs ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE jobs ADD COLUMN last_sign_at REAL;
+""",
+    """
+CREATE TABLE window (  -- the one shared window, if open
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    pid INTEGER, token TEXT,  -- empty while it is being opened
+    claimed_at REAL NOT NULL
+);
 """,
 ]
 
@@ -200,6 +209,38 @@ class Store:
     def latest_job(self) -> Job | None:
         row = self._db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 1").fetchone()
         return Job.from_row(row) if row else None
+
+    # --- the shared window ---
+
+    def window_jobs(self, since: float, ended: int) -> list[Job]:
+        """Every unfinished job, then the last few that ended after a moment."""
+        rows = self._db.execute("SELECT * FROM jobs WHERE ended_at IS NULL ORDER BY id").fetchall()
+        rows += self._db.execute("SELECT * FROM jobs WHERE ended_at >= ? ORDER BY ended_at DESC LIMIT ?", (since, ended))
+        return [Job.from_row(row) for row in rows]
+
+    def claim_window(self, is_alive: Callable[[int, str], bool], pid: int | None = None, token: str | None = None) -> bool:
+        """Reserve the window before opening it, or, with a pid, take it over from inside.
+
+        False if there is one already. One transaction, so that jobs started at the same
+        moment cannot both open a window.
+        """
+        now = time.time()
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if row := self._db.execute("SELECT * FROM window").fetchone():
+                if row["pid"] is not None:
+                    taken = is_alive(row["pid"], row["token"])
+                else:
+                    taken = pid is None and 0 <= now - row["claimed_at"] < WINDOW_OPENS_WITHIN
+                if taken:
+                    return False
+            self._db.execute("INSERT OR REPLACE INTO window VALUES (1, ?, ?, ?)", (pid, token, now))
+        return True
+
+    def release_window(self, pid: int | None = None) -> None:
+        self._db.execute("DELETE FROM window WHERE pid IS ?", (pid,))
+
+    # --- a job's life ---
 
     def set_supervisor(self, job_id: int, pid: int, token: str | None, session_bound: bool) -> None:
         self._db.execute(

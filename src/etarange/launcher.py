@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -46,6 +47,22 @@ def launch(store: Store, root: Path, name: str, argv: list[str], notify: bool = 
         time.sleep(0.05)
     process.returncode = process.returncode or 0  # leaving it running is intended, no ResourceWarning
     return job
+
+
+def show_window(store: Store, root: Path, job: Job) -> bool | None:
+    """Open the shared window. None if one is open already, False if this system cannot."""
+    if not store.claim_window(platform_.is_same_process):
+        return None
+    if platform_.open_window([sys.executable, *module_args("etarange", "watch", str(job.id), "--hold")], cwd=root):
+        return True
+    store.release_window()
+    return False
+
+
+def take_window(store: Store) -> bool:
+    """Called by the window itself. False if another one was faster."""
+    pid = os.getpid()
+    return store.claim_window(platform_.is_same_process, pid, platform_.process_start_token(pid))
 
 
 def reconcile(store: Store, job: Job) -> Job:

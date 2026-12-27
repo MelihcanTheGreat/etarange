@@ -1,11 +1,13 @@
 import io
+import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from rich.console import Console
 from rich.panel import Panel
 
-from etarange import platform_, ui
+from etarange import platform_, store as store_module, ui
 from etarange.cli import default_name
 from etarange.progress import LineSplitter, Progress, clean, last_visible_line, parse_count, parse_line
 from etarange.redact import mask_command, mask_text
@@ -198,4 +200,90 @@ def test_every_line_fits_narrow_windows(tmp_path, width, status):
     console.print(ui.render(*args))
     lines = console.file.getvalue().splitlines()
     assert {len(line) for line in lines} == {width}
+    store.close()
+
+
+def test_only_one_window_is_opened(tmp_path):
+    store, alive = Store(tmp_path), {}
+
+    def is_alive(pid, token):
+        return alive.get(pid) == token
+
+    def reserve(_):
+        own = Store(tmp_path)
+        try:
+            return own.claim_window(is_alive)
+        finally:
+            own.close()
+
+    with ThreadPoolExecutor(8) as pool:
+        assert sum(pool.map(reserve, range(8))) == 1, "jobs started together open one window"
+    alive[7] = "a"
+    assert store.claim_window(is_alive, 7, "a"), "the window itself takes over"
+    assert not store.claim_window(is_alive) and not store.claim_window(is_alive, 8, "b")
+    store.release_window(8)
+    assert not store.claim_window(is_alive), "only the owner can release it"
+    alive.clear()
+    assert store.claim_window(is_alive), "it was closed without a goodbye"
+    store.release_window()
+    assert store.claim_window(is_alive)
+    store.close()
+
+
+def test_a_window_that_never_appeared_is_not_waited_for(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    assert store.claim_window(platform_.is_same_process)
+    later = time.time() + store_module.WINDOW_OPENS_WITHIN + 1
+    monkeypatch.setattr(store_module.time, "time", lambda: later)
+    assert store.claim_window(platform_.is_same_process)
+    store.close()
+
+
+def dashboard_of(store, since=0.0, width=80, height=30):
+    console = Console(file=io.StringIO(), width=width, height=height, legacy_windows=False)
+    reader = ui.Reader(store)
+    views = [reader.read(job) for job in store.window_jobs(since, ui.MAX_ENDED + 1)]
+    console.print(ui.dashboard(views, console, time.time(), 3))
+    return console.file.getvalue(), ui.dashboard_title(views)
+
+
+def test_the_window_shows_all_jobs(tmp_path):
+    store = Store(tmp_path)
+    jobs = [store.create_job(name, ".", "x") for name in ("old", "video", "audio")]
+    for job in jobs:
+        store.set_running(job.id, os.getpid(), platform_.process_start_token(os.getpid()))
+        store.record(job.id, Progress(9, 20), "line")
+    text, title = dashboard_of(store)
+    assert all(name in text for name in ("old", "video", "audio"))
+    assert "Press Enter" not in text and title == "45% old (+2 more)"
+
+    store.finish(jobs[0].id, ERROR, 1)
+    store.set_waiting(jobs[2].id, "ok?")
+    text, title = dashboard_of(store)
+    assert text.index("ok?") < text.index("video") < text.index("ended earlier") < text.index("old")
+    assert title == "waiting for you: audio (+1 more)"
+
+    store.finish(jobs[1].id, DONE, 0)
+    store.finish(jobs[2].id, DONE, 0)
+    text, title = dashboard_of(store)
+    assert "Press Enter to close" in text and "next job will show up here" in text and title == "done: audio"
+    assert "old" not in dashboard_of(store, since=store.job(jobs[1].id).ended_at)[0], "ended before the window opened"
+    store.close()
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 4, 12])
+@pytest.mark.parametrize("width, height", [(80, 30), (120, 12), (40, 20)])
+def test_the_window_is_never_overfull(tmp_path, count, width, height):
+    store = Store(tmp_path)
+    for number in range(count + 9):
+        job = store.create_job(f"job {number:02d} with a rather long name", ".", "x")
+        store.set_running(job.id, os.getpid(), platform_.process_start_token(os.getpid()))
+        store.record(job.id, Progress(9, 20, "", "a_very_long_file_name.wav"), "line")
+        if number < 9:
+            store.finish(job.id, DONE, 0)
+    text, _ = dashboard_of(store, width=width, height=height)
+    lines = text.splitlines()
+    assert len(lines) <= height and max(map(len, lines)) <= width
+    if count == 12:
+        assert "more running" in text
     store.close()

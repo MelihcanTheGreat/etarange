@@ -34,7 +34,7 @@ uv tool install .
 ```
 
 `pipx install .` works as well. With uv you do not need Python beforehand; it fetches one.
-Close open etarange windows before upgrading, because Windows locks files that are in use.
+Close the etarange window before upgrading, because Windows locks files that are in use.
 
 ## Use
 
@@ -42,7 +42,8 @@ Close open etarange windows before upgrading, because Windows locks files that a
 etarange run --name "dub episode 12" -- python dub.py episode12.txt
 ```
 
-A window opens and you get a notification when the job ends, fails or needs you.
+A window opens and you get a notification when the job ends, fails or needs you. There is only ever one window: jobs you
+start while it is open show up in it, and it stays for the next one until you press Enter or close it.
 
 | Command | |
 |---|---|
@@ -124,8 +125,8 @@ Everything stays in one folder and nothing is written into your projects:
 - Linux: `~/.local/share/etarange`
 
 Set `ETARANGE_DATA_DIR` to use another folder. To delete a log, delete its file in `logs`. To delete everything, remove the
-folder while no job is running. The sender name of notifications on Windows is kept in the registry; remove it with
-`reg delete HKCU\Software\Classes\AppUserModelId\etarange`.
+folder while no job is running and the window is closed. The sender name of notifications on Windows is kept in the
+registry; remove it with `reg delete HKCU\Software\Classes\AppUserModelId\etarange`.
 
 **Logs are the raw output of your command, including any secret it prints.** In the stored command line, names, messages and
 notifications, common secret formats are masked, but no list of formats is complete. Pass secrets through environment
