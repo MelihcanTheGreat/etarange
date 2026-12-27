@@ -104,8 +104,8 @@ and jobs with unannounced work after the last unit (49%). `python tests/scenario
 
 ## Limits
 
-- Developed and tested on Windows 11. macOS and Linux have their own code paths and a CI configuration, but **nobody has
-  run them yet**. There, `run` does not open a window; use `etarange watch` in another terminal.
+- Developed and tested on Windows 11. The tests also pass on macOS and Linux in CI, but **nobody has used it there by
+  hand yet**. There, `run` does not open a window; use `etarange watch` in another terminal.
 - Some programs end everything they started when they close, and Windows does not always allow a way out. etarange notices
   this and warns when the job starts. Shutting down the computer ends jobs too.
 - Programs that hold back their output report late. Python is told not to (`PYTHONUNBUFFERED`, `PYTHONIOENCODING=utf-8`,

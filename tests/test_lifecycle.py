@@ -229,7 +229,8 @@ def test_a_job_started_inside_a_job_is_not_called_doomed(cli):
     )
     cli("run", "--no-window", "--", sys.executable, "-c", code)
     assert cli.wait_end().status == DONE and cli.wait_end(2).status == DONE
-    assert "no warning" in cli("logs", 1).stdout
+    # Being inside our own job must add no warning; one about the surrounding session is right.
+    assert ("no warning" in cli("logs", 1).stdout) == (not platform_.dies_with_session())
 
 
 def test_no_notify(tmp_path, told):

@@ -177,6 +177,7 @@ def test_session_that_kills_its_processes(cli, allow_breakaway):
     survived = cli.wait_end().status == DONE
     warned = "may be killed when the session closes" in message
     # Microsoft Store Python escapes even the strict session, so compare with what happened.
-    assert warned == (not survived), message
+    # Where the tests themselves run in a session nothing may leave, the warning is always due.
+    assert warned == (not survived or platform_.dies_with_session()), message
     if allow_breakaway:
         assert survived

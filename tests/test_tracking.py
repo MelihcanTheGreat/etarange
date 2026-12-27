@@ -18,17 +18,14 @@ def test_ordinary_output_is_tracked(cli, style, expected):
     if style == "tqdm":
         pytest.importorskip("tqdm")
     cli("run", "--no-window", "--", sys.executable, FAKE_AUDIO, 5, 0.4, "--style", style)
-    seen = set()
-
-    def finished():
-        seen.update(step.done for step in cli.steps())
-        return not cli.job().active
-
-    cli.wait(finished)
-    assert cli.job().status == DONE
+    assert cli.wait_end().status == DONE
     (step,) = cli.steps()
     assert (step.name, step.done, step.total) == ("", expected, expected)
-    assert len(seen) >= 4, "progress must arrive while the job runs"
+    # Look at when each value was recorded; polling from here misses some on a busy machine.
+    store = Store(cli.root)
+    (track,) = store.timeline(store.job(1), 0).tracks
+    store.close()
+    assert len({point.at for point in track.points}) >= 4, "progress must arrive while the job runs"
 
 
 def test_slow_tqdm_is_not_one_update_behind(cli):
@@ -48,7 +45,7 @@ def test_unknown_total_has_no_percentage(cli):
 
 
 def test_waiting_for_the_user_and_back(cli):
-    args = [3, 0.3, "--ask-at", 2, "--ask-seconds", 2]
+    args = [3, 0.3, "--ask-at", 2, "--ask-seconds", 5]  # long enough for a slow machine to start `watch`
     cli("run", "--no-window", "--", sys.executable, FAKE_AUDIO, *args)
     cli.wait(lambda: cli.job().status == WAITING)
     output = cli("watch", 1).stdout
@@ -57,7 +54,7 @@ def test_waiting_for_the_user_and_back(cli):
     store = Store(cli.root)
     (pause,) = store.pauses(1)
     store.close()
-    assert 1.5 < pause.ended_at - pause.started_at < 3.5
+    assert 4.5 < pause.ended_at - pause.started_at < 7
 
 
 def test_waiting_is_seen_right_after_an_open_tqdm_line(cli):
