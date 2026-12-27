@@ -7,11 +7,12 @@ import re
 import time
 
 from rich import box
-from rich.console import Console, Group
+from rich.console import Console, Group, RenderableType
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from etarange import platform_
 from etarange.estimator import Estimate, estimate, rounded
 from etarange.evaluate import TARGET, Report
 from etarange.launcher import reconcile
@@ -213,43 +214,46 @@ def read_last_line(path: str) -> str:
 
 
 class Painter:
-    """Redraws a panel in place.
+    """Redraws a panel in place, on the terminal's alternate screen.
 
     rich.Live erases the old frame before drawing the next, which visibly flickers in
     the classic Windows console. Panel lines always span the full width, so writing
-    over them is enough.
+    over them is enough. On the normal screen, making the window narrower would wrap
+    the old lines and leave debris; the alternate screen is never wrapped.
     """
 
     def __init__(self, console: Console) -> None:
         self._console = console
-        self._height = 0
-        self._width = 0
+        self._drawn: tuple[int, int, int] | None = None  # width, height, lines
 
     def __enter__(self) -> Painter:
-        self._write("\x1b[?25l")  # hide the cursor
+        self._write("\x1b[?1049h\x1b[?25l\x1b[?7l")  # alternate screen, no cursor, no line wrapping
         return self
 
     def __exit__(self, *_: object) -> None:
-        self._write("\n\x1b[?25h")
+        self._write("\x1b[?7h\x1b[?25h\x1b[?1049l")
 
     def _write(self, text: str) -> None:
         self._console.file.write(text)
         self._console.file.flush()
 
-    def paint(self, panel: Panel) -> None:
+    def paint(self, content: RenderableType) -> None:
+        width, height = self._console.size
         with self._console.capture() as capture:
-            self._console.print(panel)
-        lines = capture.get().rstrip("\n").split("\n")[: max(1, self._console.height - 1)]
-        start = f"\x1b[{self._height - 1}A\r" if self._height > 1 else "\r"
-        if self._width != self._console.width:
-            start += "\x1b[J"  # resized: the old frame no longer lines up
-        end = "\n\x1b[J\x1b[A" if self._height > len(lines) else ""
-        self._write(start + "\n".join(lines) + end)
-        self._height, self._width = len(lines), self._console.width
+            self._console.print(content)
+        lines = capture.get().rstrip("\n").split("\n")[:height]
+        drawn = (width, height, len(lines))
+        # Clear only when something could be left over, to avoid flicker.
+        stale = self._drawn is None or drawn[:2] != self._drawn[:2] or drawn[2] < self._drawn[2]
+        self._write("\x1b[H" + ("\x1b[2J" if stale else "") + "\r\n".join(lines))
+        self._drawn = drawn
 
 
-def watch(store: Store, job: Job, console: Console) -> Job:
-    """Follow a job until it ends. Without a terminal, print one snapshot."""
+def watch(store: Store, job: Job, console: Console, hold: bool = False) -> Job:
+    """Follow a job until it ends. Without a terminal, print one snapshot.
+
+    With hold, the result stays on screen until Enter is pressed.
+    """
 
     def frame_at(frame: int) -> Panel:
         return render(job, steps, pauses, last_line, time.time(), frame, console.width, left)
@@ -277,11 +281,15 @@ def watch(store: Store, job: Job, console: Console) -> Job:
                 if (newest := window_title(job, steps)) != title:
                     title = newest
                     console.set_window_title(title)
-            painter.paint(frame_at(frame))
-            if not job.active:
-                return job
+            view = frame_at(frame)
+            painter.paint(view if job.active or not hold else Group(view, Text("\nPress Enter to close this window.", "dim")))
+            if not job.active and (not hold or platform_.enter_pressed()):
+                break
             frame += 1
             time.sleep(1 / FPS)
+    if not hold:
+        console.print(frame_at(0))  # leave the result in the terminal's history
+    return job
 
 
 def job_table(store: Store, jobs: list[Job], now: float) -> Table:

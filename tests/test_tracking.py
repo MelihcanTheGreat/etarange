@@ -123,3 +123,25 @@ def test_stage_one_database_is_upgraded(tmp_path):
         store = Store(tmp_path)
         assert store.job(1).name == "old" and store.steps(1)[0].done == 5 and store.pauses(1) == []
         store.close()
+
+
+def test_a_briefly_unavailable_database_is_tried_again(tmp_path, monkeypatch):
+    real, calls = sqlite3.connect, []
+
+    class Refusing:
+        row_factory = None
+
+        def execute(self, *_):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        def close(self):
+            pass
+
+    def connect(*args, **kwargs):
+        calls.append(1)
+        return Refusing() if len(calls) < 3 else real(*args, **kwargs)
+
+    monkeypatch.setattr(store_module.sqlite3, "connect", connect)
+    store = Store(tmp_path)
+    assert len(calls) == 3 and store.jobs() == []
+    store.close()

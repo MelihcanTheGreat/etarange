@@ -2,7 +2,7 @@
 
 import subprocess
 import sys
-import time
+from xml.etree import ElementTree
 
 import pytest
 
@@ -197,16 +197,39 @@ def supervise(tmp_path, *args, notify_user=True):
 def test_user_is_told_once_about_waiting_and_the_end(tmp_path, told):
     supervise(tmp_path, 3, 0.1, "--ask-at", 2, "--ask-seconds", 1.5)
     assert told == [
-        ("ses işi: waiting for you", "Is ses_02.wav good enough to continue?"),
-        ("ses işi: done", told[-1][1]),
+        ("ses işi needs you", "Is ses_02.wav good enough to continue?"),
+        ("ses işi is finished", told[-1][1]),
     ]
-    assert told[-1][1].startswith("3/3, took ")
+    assert told[-1][1].startswith("All 3 done in ")
 
 
 def test_errors_are_announced_without_log_output(tmp_path, told):
     supervise(tmp_path, 3, 0.05, "--crash-at", 2)
     ((title, body),) = told
-    assert title == "ses işi: error" and body.startswith("exit code 1 after") and "decode" not in body
+    assert title == "ses işi failed" and body.startswith("It stopped at 1 of 3 after") and "decode" not in body
+
+
+def test_failing_at_the_very_end_is_worded_sensibly(tmp_path):
+    store = Store(tmp_path)
+    job = store.create_job("video", ".", "x")
+    store.set_running(job.id, 1, None)
+    store.record(job.id, Progress(9, 9), "line")
+    store.finish(job.id, ERROR, 1)
+    assert notify.ended_text(store.job(job.id), store.steps(job.id), "5s") == (
+        "video failed", "It ended with an error after 5s.",
+    )  # fmt: skip
+    store.close()
+
+
+def test_a_job_started_inside_a_job_is_not_called_doomed(cli):
+    code = (
+        "import subprocess, sys\n"
+        "inner = [sys.executable, '-m', 'etarange', 'run', '--no-notify', '--no-window', '--', sys.executable, '-c', 'pass']\n"
+        "print(subprocess.run(inner, capture_output=True, text=True).stderr or 'no warning')"
+    )
+    cli("run", "--no-window", "--", sys.executable, "-c", code)
+    assert cli.wait_end().status == DONE and cli.wait_end(2).status == DONE
+    assert "no warning" in cli("logs", 1).stdout
 
 
 def test_no_notify(tmp_path, told):
@@ -223,17 +246,22 @@ def test_stopping_is_not_announced():
 
 @pytest.mark.skipif(not platform_.IS_WINDOWS, reason="Windows only")
 def test_text_is_never_run_as_code(tmp_path, monkeypatch):
-    """The real script with hostile text, but shown under a name Windows does not know."""
-    marker = tmp_path / "pwned"
-    monkeypatch.setattr(platform_, "APP_ID", "etarange-test-unregistered")
+    """The real script with hostile text, writing the notification to a file instead of the screen."""
+    marker, result = tmp_path / "pwned", tmp_path / "toast.xml"
+    show = "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:ETARANGE_APP).Show($toast)"
+    assert show in platform_._TOAST
+    save = "[IO.File]::WriteAllText($env:ETARANGE_TEST_FILE, $xml.GetXml())"
+    monkeypatch.setattr(platform_, "_TOAST", platform_._TOAST.replace(show, save))
     monkeypatch.setattr(platform_, "_register_app", lambda: None)
+    monkeypatch.setenv("ETARANGE_TEST_FILE", str(result))
     started = []
     real = subprocess.Popen
     monkeypatch.setattr(platform_.subprocess, "Popen", lambda *a, **k: started.append(real(*a, **k)) or started[-1])
-    platform_.show_notification(f"$(New-Item '{marker}'); \"' & <x>", f"`n'; New-Item '{marker}' #")
+    title, body = f"$(New-Item '{marker}'); \"' & <x> ğüş", f"`n'; New-Item '{marker}' #"
+    platform_.show_notification(title, body)
     started[0].wait(30)
-    time.sleep(0.2)
-    assert not marker.exists()
+    texts = [node.text for node in ElementTree.parse(result).iter("text")]
+    assert texts == [title, body] and not marker.exists()
 
 
 def test_statuses_are_distinct():

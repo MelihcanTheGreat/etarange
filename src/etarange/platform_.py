@@ -123,6 +123,7 @@ if IS_WINDOWS:
     _k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     _k32.CreateJobObjectW.restype = wintypes.HANDLE
     _k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
     _k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
     _k32.QueryInformationJobObject.argtypes = [
         wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p
@@ -145,6 +146,15 @@ if IS_WINDOWS:
     def _in_job(process_handle: int) -> bool:
         result = wintypes.BOOL()
         return bool(_k32.IsProcessInJob(process_handle, None, ctypes.byref(result)) and result.value)
+
+    def enter_pressed() -> bool:
+        """Whether Enter was pressed since the last call. Never waits."""
+        import msvcrt
+
+        while msvcrt.kbhit():
+            if msvcrt.getwch() in "\r\n":
+                return True
+        return False
 
     def dies_with_session() -> bool:
         """Whether we are stuck in a job object, whose owner may kill its members.
@@ -209,6 +219,12 @@ if not IS_WINDOWS:
     def enable_ansi() -> None:
         pass
 
+    def enter_pressed() -> bool:
+        import select
+
+        ready = select.select([sys.stdin], [], [], 0)[0]
+        return bool(ready and sys.stdin.readline())
+
     def dies_with_session() -> bool:
         return False
 
@@ -228,6 +244,24 @@ if IS_WINDOWS:
             ("active", wintypes.DWORD),
             ("terminated", wintypes.DWORD),
         ]
+
+    class _BasicLimits(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
+        _fields_ = [
+            ("process_time", ctypes.c_int64),
+            ("job_time", ctypes.c_int64),
+            ("flags", wintypes.DWORD),
+            ("min_working_set", ctypes.c_size_t),
+            ("max_working_set", ctypes.c_size_t),
+            ("active_limit", wintypes.DWORD),
+            ("affinity", ctypes.c_size_t),
+            ("priority", wintypes.DWORD),
+            ("scheduling", wintypes.DWORD),
+        ]
+
+    class _Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [("basic", _BasicLimits), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+    _BREAKAWAY_OK = 0x800  # only honoured in the extended structure
 
     class _ProcessEntry(ctypes.Structure):  # PROCESSENTRY32W
         _fields_ = [
@@ -298,6 +332,9 @@ if IS_WINDOWS:
 
         def __init__(self, argv: list[str], **kwargs) -> None:
             self._job = _k32.CreateJobObjectW(None, None)
+            # A job may start another etarange job, which has to outlive it. We still see it as a descendant.
+            limits = _Limits(basic=_BasicLimits(flags=_BREAKAWAY_OK))
+            _k32.SetInformationJobObject(self._job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
             # Suspended until it is a member, so no descendant can slip out.
             flags = _CREATE_SUSPENDED | subprocess.CREATE_NEW_PROCESS_GROUP
             self.root = subprocess.Popen(argv, creationflags=flags, **kwargs)
@@ -465,7 +502,7 @@ def show_notification(title: str, body: str) -> None:
 
 
 def _register_app() -> None:
-    """Windows drops notifications from unknown senders; this per-user key names us."""
+    """Show a readable sender on notifications, through a key of the current user."""
     import winreg
 
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\AppUserModelId\{APP_ID}") as key:

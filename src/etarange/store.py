@@ -16,6 +16,7 @@ DONE, ERROR, STOPPED = "done", "error", "stopped"
 ACTIVE = (STARTING, RUNNING, WAITING, STALLED)
 USER, SLEEP = "user", "sleep"  # kinds of pauses
 HISTORY_RUNS = 10
+OPEN_ATTEMPTS = 8
 # Sample spacing as a share of the step's age: precise early on, bounded for week-long jobs.
 SAMPLE_SPACING = 0.002
 AUTO = "auto"  # source of guessed progress; anything the job reports itself replaces it
@@ -137,13 +138,28 @@ class Store:
     def __init__(self, root: Path) -> None:
         self.logs = root / "logs"
         self.logs.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(root / "etarange.db", timeout=10, isolation_level=None)
-        self._db.row_factory = sqlite3.Row
-        self._db.execute("PRAGMA foreign_keys = ON")
+        self._db = self._connect(root / "etarange.db")
         if self._version() > len(_MIGRATIONS):
             raise RuntimeError("the job database was written by a newer etarange; please upgrade")
         if self._version() < len(_MIGRATIONS):
             self._migrate()
+
+    @staticmethod
+    def _connect(path: Path) -> sqlite3.Connection:
+        """Open and read once. Windows may briefly refuse while the last other user is closing the file."""
+        for attempt in range(OPEN_ATTEMPTS):
+            db = sqlite3.connect(path, timeout=10, isolation_level=None)
+            db.row_factory = sqlite3.Row
+            try:
+                db.execute("PRAGMA foreign_keys = ON")
+                db.execute("PRAGMA user_version").fetchone()
+                return db
+            except sqlite3.OperationalError:
+                db.close()
+                if attempt == OPEN_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+        raise AssertionError("unreachable")
 
     def _version(self) -> int:
         return self._db.execute("PRAGMA user_version").fetchone()[0]

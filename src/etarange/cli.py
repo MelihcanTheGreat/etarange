@@ -26,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser(
         "run", help="start a job in the background", usage='etarange run [--name NAME] [--no-window] [--no-notify] -- COMMAND [ARGS...]'
     )
-    run.add_argument("--name", help="display name (default: the program name)")
+    run.add_argument("--name", help="display name (default: the script or program name)")
     run.add_argument("--no-window", action="store_true", help="do not open a watch window")
     run.add_argument("--no-notify", action="store_true", help="no desktop notification when it ends or needs you")
 
@@ -69,10 +69,27 @@ def find_job(store: Store, job_id: int | None) -> Job:
     return job
 
 
+_RUNNERS = frozenset("python python3 pythonw py node deno bun ruby perl bash sh pwsh powershell cmd uv npx".split())
+_SCRIPTS = frozenset(".py .js .mjs .ts .rb .pl .sh .ps1 .cmd .bat".split())
+
+
+def default_name(command: list[str]) -> str:
+    """'render' for "python -u render.py", because 'python' would tell nobody anything."""
+    program = Path(command[0]).stem
+    if program.lower() not in _RUNNERS:
+        return program
+    for previous, arg in zip(command, command[1:]):
+        if previous == "-m":
+            return arg
+        if Path(arg).suffix.lower() in _SCRIPTS and "\n" not in arg:
+            return Path(arg).stem
+    return program
+
+
 def cmd_run(args: argparse.Namespace, command: list[str], store: Store, root: Path) -> int:
     if not command:
         return fail('put the command after "--", for example: etarange run --name video -- python render.py')
-    job = launch(store, root, args.name or Path(command[0]).stem, command, notify=not args.no_notify)
+    job = launch(store, root, args.name or default_name(command), command, notify=not args.no_notify)
     if job.status == ERROR and job.child_pid is None:
         return fail(f"job {job.id} failed: {job.note}")
     print(f"job {job.id} started: {job.name}")
@@ -95,9 +112,7 @@ def cmd_watch(args: argparse.Namespace, store: Store) -> int:
     console = Console()
     job = find_job(store, args.id)
     try:
-        job = ui.watch(store, job, console)
-        if args.hold:
-            input("\nPress Enter to close this window. ")
+        ui.watch(store, job, console, hold=args.hold)
     except (KeyboardInterrupt, EOFError):
         if store.job(job.id).active:
             console.print(f"Stopped watching. Job {job.id} keeps running.")

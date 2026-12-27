@@ -1,10 +1,12 @@
 import io
+import time
 
 import pytest
 from rich.console import Console
 from rich.panel import Panel
 
 from etarange import platform_, ui
+from etarange.cli import default_name
 from etarange.progress import LineSplitter, Progress, clean, last_visible_line, parse_count, parse_line
 from etarange.redact import mask_command, mask_text
 from etarange.store import DONE, ERROR, RUNNING, Store
@@ -100,6 +102,17 @@ def test_batch_file_arguments_cannot_inject(tmp_path):
             platform_.resolve_command([str(batch), bad])
 
 
+@pytest.mark.parametrize(
+    "command, name",
+    [
+        (["python", "-u", r"work/render.py", "a.mp4"], "render"), (["py", "-m", "pytest", "-q"], "pytest"),
+        (["ffmpeg", "-i", "a.py"], "ffmpeg"), (["python", "-c", "print(1)"], "python"), (["npm", "run", "x"], "npm"),
+    ],
+)  # fmt: skip
+def test_default_name(command, name):
+    assert default_name(command) == name
+
+
 def test_first_recorded_end_wins(tmp_path):
     store = Store(tmp_path)
     job = store.create_job("a", ".", "x")
@@ -144,14 +157,45 @@ def test_no_percentage_without_a_total(tmp_path):
     store.close()
 
 
-def test_painter_draws_over_the_old_frame_without_erasing():
+def test_painter_erases_only_when_something_could_be_left_over():
     out = io.StringIO()
     console = Console(file=out, width=40, height=30, force_terminal=True, legacy_windows=False)
     painter = ui.Painter(console)
-    painter.paint(Panel("one\ntwo"))
-    for text, erases in (("three\nfour", False), ("short", True)):
+
+    def erases(text, **size):
+        for name, value in size.items():
+            setattr(console, name, value)
         out.seek(0)
         out.truncate()
         painter.paint(Panel(text))
-        assert out.getvalue().startswith("\x1b[3A\r")
-        assert ("\x1b[J" in out.getvalue()) == erases
+        assert out.getvalue().startswith("\x1b[H")
+        return "\x1b[2J" in out.getvalue()
+
+    assert erases("one\ntwo")
+    assert not erases("three\nfour"), "a normal redraw must not flicker"
+    assert erases("short")
+    assert erases("short", width=25), "resized"
+    assert not erases("short")
+
+
+@pytest.mark.parametrize("width", [20, 30, 45, 80, 200])
+@pytest.mark.parametrize("status", [RUNNING, "waiting", "stalled", ERROR])
+def test_every_line_fits_narrow_windows(tmp_path, width, status):
+    store = Store(tmp_path)
+    job = store.create_job("a rather long job name ğüşİı", ".", "x")
+    store.set_running(job.id, 1, None)
+    store.record(job.id, Progress(9, 200, "Encode everything", "a_very_long_file_name.wav"), "line")
+    store.record(job.id, Progress(3, 10, "Upload", "part"), "line")
+    if status == "waiting":
+        store.set_waiting(job.id, "Is this storyboard good enough to continue with?")
+    elif status == "stalled":
+        store.set_stalled(job.id, True)
+    elif status == ERROR:
+        store.finish(job.id, ERROR, 1, "ended unexpectedly, exit code unknown")
+    console = Console(file=io.StringIO(), width=width)
+    left = "14-23 min  ends 15:02-15:11  (with 3 earlier runs)"
+    args = (store.job(job.id), store.steps(job.id), store.pauses(job.id), "last " * 30, time.time(), 3, width, left)
+    console.print(ui.render(*args))
+    lines = console.file.getvalue().splitlines()
+    assert {len(line) for line in lines} == {width}
+    store.close()

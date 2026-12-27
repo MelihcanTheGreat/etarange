@@ -3,7 +3,7 @@
 Run a long job outside your terminal or AI coding session, watch it in its own window, and get an honest time range
 instead of a made-up number.
 
-<!-- GIF: docs/demo.gif, about 15 seconds: start a job, close the terminal, the window keeps going -->
+![etarange demo — start a job, close the terminal, the window keeps counting](docs/demo.gif)
 
 ```
 ┌──────────────────────────────── etarange #7 ────────────────────────────────┐
@@ -34,6 +34,7 @@ uv tool install .
 ```
 
 `pipx install .` works as well. With uv you do not need Python beforehand; it fetches one.
+Close open etarange windows before upgrading, because Windows locks files that are in use.
 
 ## Use
 
@@ -123,7 +124,7 @@ Everything stays in one folder and nothing is written into your projects:
 - Linux: `~/.local/share/etarange`
 
 Set `ETARANGE_DATA_DIR` to use another folder. To delete a log, delete its file in `logs`. To delete everything, remove the
-folder while no job is running. Notifications on Windows need a name in the registry; remove it with
+folder while no job is running. The sender name of notifications on Windows is kept in the registry; remove it with
 `reg delete HKCU\Software\Classes\AppUserModelId\etarange`.
 
 **Logs are the raw output of your command, including any secret it prints.** In the stored command line, names, messages and
