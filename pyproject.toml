@@ -4,9 +4,19 @@ build-backend = "hatchling.build"
 
 [project]
 name = "etarange"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "Run long jobs detached from your session, watch their progress and get an honest time range."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+keywords = ["eta", "progress", "background jobs", "cli"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: Python :: 3",
+]
 dependencies = ["rich>=13.7"]
 
 [project.optional-dependencies]
