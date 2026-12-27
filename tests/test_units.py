@@ -123,6 +123,17 @@ def test_bar_shows_five_of_ten_and_moves():
     assert len({bar[5] for bar in bars}) > 1
 
 
+def test_window_title_tells_the_state(tmp_path):
+    store = Store(tmp_path)
+    job = store.create_job("video", ".", "x")
+    store.set_running(job.id, 1, None)
+    store.record(job.id, Progress(9, 20), "line")
+    assert ui.window_title(store.job(job.id), store.steps(job.id)) == "45% video"
+    store.set_waiting(job.id, "ok?")
+    assert ui.window_title(store.job(job.id), store.steps(job.id)) == "waiting for you: video"
+    store.close()
+
+
 def test_no_percentage_without_a_total(tmp_path):
     store = Store(tmp_path)
     job = store.create_job("a", ".", "x")

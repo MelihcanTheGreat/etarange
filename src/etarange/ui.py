@@ -45,12 +45,26 @@ def format_range(low: float, high: float) -> str:
     return f"{first // unit}-{last // unit} {name}" if first else f"under {last // unit} {name}"
 
 
-def format_left(guess: Estimate | None, steps: list[Step]) -> str:
+def format_clock(low: float, high: float, now: float) -> str:
+    """'ends 15:02-15:11', from the same rounded range. Empty when the clock adds nothing."""
+    first, last = rounded(low, high)
+    if last < 120:
+        return ""
+    today = time.localtime(now)[:3]
+    begin, end = time.localtime(now + first), time.localtime(now + last)
+    if end[:3] == today:
+        return f"ends {time.strftime('%H:%M', begin)}-{time.strftime('%H:%M', end)}"
+    return f"ends {time.strftime('%d.%m. %H:%M', begin)} - {time.strftime('%d.%m. %H:%M', end)}"
+
+
+def format_left(guess: Estimate | None, steps: list[Step], now: float | None = None) -> str:
     """The remaining time, or why there is none. Empty when nothing is known at all."""
     if guess:
         scope = "" if guess.whole_job else " for this step"
         source = f"  (with {guess.runs} earlier run{'s' * (guess.runs > 1)})" if guess.runs else ""
-        return format_range(guess.low, guess.high) + scope + source
+        # The clock only for a running job: while it waits for the user, the end keeps moving.
+        clock = format_clock(guess.low, guess.high, now) if now and guess.whole_job else ""
+        return format_range(guess.low, guess.high) + scope + (f"  {clock}" if clock else "") + source
     unfinished = [step for step in steps if step.total and step.done < step.total]
     if not unfinished:
         return ""
@@ -181,6 +195,14 @@ def render(
     return Panel(Group(*rows), box.SQUARE, title=f"etarange #{job.id}", border_style=color, padding=(0, 1))
 
 
+def window_title(job: Job, steps: list[Step]) -> str:
+    """Readable from the taskbar: '45% video', 'waiting for you: video'."""
+    if job.status != RUNNING:
+        return f"{_LABELS.get(job.status, job.status)}: {job.name}"
+    step = steps[-1] if steps else None
+    return f"{100 * step.done // step.total}% {job.name}" if step and step.total else job.name
+
+
 def read_last_line(path: str) -> str:
     try:
         with open(path, "rb") as log:
@@ -235,7 +257,9 @@ def watch(store: Store, job: Job, console: Console) -> Job:
     def read(job: Job) -> tuple:
         job = reconcile(store, job)
         steps = store.steps(job.id)
-        left = format_left(estimate(store.timeline(job, time.time()), history), steps) if job.active else ""
+        now, left = time.time(), ""
+        if job.active:
+            left = format_left(estimate(store.timeline(job, now), history), steps, now if job.status == RUNNING else None)
         return job, steps, store.pauses(job.id), read_last_line(job.log_path), left
 
     history = store.history(job)
@@ -243,13 +267,16 @@ def watch(store: Store, job: Job, console: Console) -> Job:
     if not console.is_terminal or console.legacy_windows:
         console.print(frame_at(0))
         return job
-    console.set_window_title(f"etarange - {job.name}")
+    title = ""
     with Painter(console) as painter:
         frame, next_read = 0, 0.0
         while True:
             if time.monotonic() >= next_read:
                 job, steps, pauses, last_line, left = read(store.job(job.id))
                 next_read = time.monotonic() + READ_EVERY
+                if (newest := window_title(job, steps)) != title:
+                    title = newest
+                    console.set_window_title(title)
             painter.paint(frame_at(frame))
             if not job.active:
                 return job

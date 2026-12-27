@@ -13,7 +13,7 @@ instead of a made-up number.
 │ 5/10  50%  part_05.wav                                                      │
 │                                                                             │
 │ elapsed  6m 12s                                                             │
-│ left     4-7 min                                                            │
+│ left     4-7 min  ends 15:02-15:05                                          │
 │ last log [5/10] part_05.wav                                                 │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -21,6 +21,7 @@ instead of a made-up number.
 - **Survives.** Closing the terminal, the IDE or the agent session does not end the job. Closing the window doesn't either.
 - **Honest.** Time spent loading a model is not mistaken for pace, waiting for you does not count, and when there is
   too little to go on it says "too early to estimate".
+- **Live.** The range is recalculated all the time and narrows as the job goes on.
 - **Learns.** Repeat a job and its earlier runs sharpen the range.
 - **Local.** No network requests, no telemetry, one dependency ([rich](https://github.com/Textualize/rich)).
 
@@ -93,6 +94,10 @@ using only what was known at each moment. During development:
 
 \* of the job's duration. "Simple average" is elapsed / done × remaining.
 
+tqdm's own estimate is better than the simple average because it follows the recent pace. On the first run of a job, the
+middle of our range is about as accurate as tqdm's number (10.1% against 10.2% on the shapes not used for tuning). What
+etarange adds is the range itself and, from the second run on, its memory: with 5 earlier runs, 5.2% against 13.2%.
+
 So a first run of an unusual job misses the goal. The worst cases are jobs that keep slowing down faster and faster (34%)
 and jobs with unannounced work after the last unit (49%). `python tests/scenarios.py` prints all of it.
 
@@ -137,6 +142,8 @@ python -m pytest
 ```
 
 Next: notifications through Telegram.
+
+If etarange saved you some waiting, a star helps others find it.
 
 ## License
 

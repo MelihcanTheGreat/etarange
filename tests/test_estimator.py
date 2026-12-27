@@ -148,6 +148,15 @@ def test_ranges_are_readable(low, high, text):
     assert ui.format_range(low, high) == text
 
 
+def test_the_clock_matches_the_range():
+    import time
+
+    noon = time.mktime((2026, 5, 4, 12, 0, 0, 0, 0, -1))
+    assert ui.format_clock(840, 1380, noon) == "ends 12:15-12:25"
+    assert ui.format_clock(20, 50, noon) == "", "seconds need no clock"
+    assert ui.format_clock(11.5 * 3600, 13 * 3600, noon) == "ends 05.05. 00:00 - 05.05. 01:00"
+
+
 def test_rounding_never_collapses():
     for low in range(0, 40_000, 37):
         a, b = rounded(low, low * 1.01)
