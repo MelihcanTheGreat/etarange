@@ -20,6 +20,9 @@ class Cli:
         self.env["ETARANGE_DATA_DIR"] = str(root)
 
     def __call__(self, *args, check=True, timeout=30):
+        if args[0] == "run" and "--notify" not in args:
+            args = ("run", "--no-notify", *args[1:])
+        args = [arg for arg in args if arg != "--notify"]
         result = subprocess.run(
             [sys.executable, "-m", "etarange", *map(str, args)],
             cwd=self.cwd, env=self.env, capture_output=True, encoding="utf-8", timeout=timeout,

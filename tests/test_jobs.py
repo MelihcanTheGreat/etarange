@@ -68,7 +68,7 @@ def test_secrets_do_not_reach_the_database(cli):
 
 def test_modules_in_the_project_folder_do_not_shadow_ours(cli):
     (cli.cwd / "rich.py").write_text("raise SystemExit('shadowed')")
-    entry = [sys.executable, "-P", "-m", "etarange", "run", "--no-window", "--", sys.executable, "-c", "pass"]
+    entry = [sys.executable, "-P", "-m", "etarange", "run", "--no-notify", "--no-window", "--", sys.executable, "-c", "pass"]
     subprocess.run(entry, cwd=cli.cwd, env=cli.env, check=True, capture_output=True, timeout=30)
     assert cli.wait_end().status == DONE
 
@@ -112,7 +112,7 @@ SHELLS = {
 @windows_only
 @pytest.mark.parametrize("shell", SHELLS)
 def test_job_survives_when_its_terminal_is_killed(cli, shell):
-    line = f'"{sys.executable}" -m etarange run --name survivor --no-window -- "{sys.executable}" "{FAKE_AUDIO}" 10 0.5'
+    line = f'"{sys.executable}" -m etarange run --name survivor --no-notify --no-window -- "{sys.executable}" "{FAKE_AUDIO}" 10 0.5'
     if shell == "cmd":
         command = f'cmd /k "{line}"'
     else:
@@ -159,7 +159,7 @@ def test_session_that_kills_its_processes(cli, allow_breakaway):
         "print(r.stderr.strip() or 'no warning', flush=True)\n"
         "time.sleep(60)"
     )
-    run = [sys.executable, "-m", "etarange", "run", "--no-window", "--", sys.executable, str(FAKE_AUDIO), "10", "0.4"]
+    run = [sys.executable, "-m", "etarange", "run", "--no-notify", "--no-window", "--", sys.executable, str(FAKE_AUDIO), "10", "0.4"]
     session = subprocess.Popen(
         [sys._base_executable, "-c", session_code, *run],
         cwd=cli.cwd, env=cli.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,

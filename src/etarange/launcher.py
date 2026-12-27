@@ -10,9 +10,10 @@ from pathlib import Path
 
 from etarange import platform_
 from etarange.redact import mask_command, mask_text
-from etarange.store import ERROR, STARTING, Job, Store
+from etarange.store import ERROR, STARTING, STOPPED, Job, Store
 
 START_TIMEOUT = 20.0
+STOP_TIMEOUT = 20.0
 
 
 def module_args(*args: str) -> list[str]:
@@ -20,7 +21,7 @@ def module_args(*args: str) -> list[str]:
     return ["-P", "-m", *args]
 
 
-def launch(store: Store, root: Path, name: str, argv: list[str]) -> Job:
+def launch(store: Store, root: Path, name: str, argv: list[str], notify: bool = True) -> Job:
     argv = platform_.resolve_command(argv)
     cwd = os.getcwd()
     job = store.create_job(mask_text(name), cwd, subprocess.list2cmdline(mask_command(argv)))
@@ -28,7 +29,7 @@ def launch(store: Store, root: Path, name: str, argv: list[str]) -> Job:
         process = platform_.spawn_detached(module_args("etarange.supervisor", str(root), str(job.id)), cwd=root)
         # Sent over a pipe: the unmasked command never reaches the disk or our own command line.
         with process.stdin:
-            process.stdin.write(json.dumps({"argv": argv, "cwd": cwd}).encode("ascii"))
+            process.stdin.write(json.dumps({"argv": argv, "cwd": cwd, "notify": notify}).encode("ascii"))
     except OSError as error:
         store.finish(job.id, ERROR, None, f"could not start the supervisor: {error}")
         return store.job(job.id)
@@ -64,3 +65,23 @@ def reconcile(store: Store, job: Job) -> Job:
         last_sign = time.time()
     store.finish(job.id, ERROR, None, "ended unexpectedly, exit code unknown (shutdown or killed?)", at=last_sign)
     return store.job(job.id)
+
+
+def stop(store: Store, job: Job) -> bool:
+    """End a job and everything it started. False if there was nothing left to stop."""
+    job = reconcile(store, job)
+    supervised = platform_.is_same_process(job.supervisor_pid, job.supervisor_token)
+    if supervised:
+        # The supervisor holds the whole process tree, so it can do this without guessing.
+        store.request_stop(job.id)
+        deadline = time.monotonic() + STOP_TIMEOUT
+        while time.monotonic() < deadline:
+            if not platform_.is_same_process(job.supervisor_pid, job.supervisor_token):
+                return True
+            time.sleep(0.05)
+    elif not job.active:
+        return False
+    if platform_.is_same_process(job.child_pid, job.child_token):
+        platform_.kill_tree(job.child_pid)
+    store.finish(job.id, STOPPED, None)
+    return True

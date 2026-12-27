@@ -17,7 +17,8 @@ from etarange.evaluate import TARGET, Report
 from etarange.launcher import reconcile
 from etarange.platform_ import console_encoding
 from etarange.progress import last_visible_line
-from etarange.store import DONE, ERROR, RUNNING, STARTING, USER, WAITING, Job, Pause, Step, Store
+from etarange.store import DONE, ERROR, RUNNING, STALLED, STARTING, STOPPED, USER, WAITING, Job, Pause, Step, Store
+from etarange.text import format_duration
 
 FPS = 10
 READ_EVERY = 0.4
@@ -29,15 +30,10 @@ _TAIL_BYTES = 8192
 _WAVE = "░▒▓█▓▒"
 _SPINNER = "|/-\\"
 _MOVING = (STARTING, RUNNING)
-_COLORS = {STARTING: "cyan", RUNNING: "cyan", WAITING: "yellow", DONE: "green", ERROR: "red"}
-
-
-def format_duration(seconds: float) -> str:
-    minutes, secs = divmod(max(0, int(seconds)), 60)
-    hours, minutes = divmod(minutes, 60)
-    if hours:
-        return f"{hours}h {minutes:02d}m"
-    return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
+_COLORS = {
+    STARTING: "cyan", RUNNING: "cyan", WAITING: "yellow", STALLED: "magenta", DONE: "green", ERROR: "red", STOPPED: "white",
+}  # fmt: skip
+_LABELS = {WAITING: "waiting for you", STALLED: "may be stuck"}
 
 
 def format_range(low: float, high: float) -> str:
@@ -90,7 +86,7 @@ def progress_bar(done: int, total: int | None, width: int, frame: int, status: s
                 bar.append("█" * cell, "green")
             elif index == done and moving:
                 bar.append("".join(_WAVE[(i - frame) % len(_WAVE)] for i in range(cell)), color)
-            elif index == done and status in (ERROR, WAITING):
+            elif index == done and status in (ERROR, WAITING, STALLED, STOPPED):
                 bar.append("▒" * cell, color)
             else:
                 bar.append("░" * cell, "bright_black")
@@ -139,8 +135,7 @@ def render(
     header = Table.grid(expand=True)
     header.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
     header.add_column(justify="right", no_wrap=True)
-    label = "waiting for you" if job.status == WAITING else job.status
-    state = Text(f"{spinner}{label}", style=f"bold {color}")
+    state = Text(f"{spinner}{_LABELS.get(job.status, job.status)}", style=f"bold {color}")
     if job.exit_code:
         state.append(f" (exit code {job.exit_code})")
     header.add_row(Text(job.name, style="bold"), state)
@@ -174,6 +169,9 @@ def render(
     if waited >= 1:
         timing += f"  (waited for you {format_duration(waited)})"
     rows += [Text(), Text(timing)]
+    if job.status == STALLED:
+        quiet = now - max(job.last_sign_at or 0, *(step.updated_at for step in steps), job.started_at or now)
+        rows.append(Text(f"no sign of life for {format_duration(quiet)}; end it with: etarange stop {job.id}", color))
     if left and job.active:
         rows.append(Text.assemble("left     ", (left, "dim" if left.startswith("too") else "bold")))
     if job.note:
@@ -269,7 +267,7 @@ def job_table(store: Store, jobs: list[Job], now: float) -> Table:
         left = ""
         if job.active:
             left = format_left(estimate(store.timeline(job, now), store.history(job)), steps)
-        status = Text(job.status, _COLORS[job.status])
+        status = Text(_LABELS.get(job.status, job.status), _COLORS[job.status])
         table.add_row(str(job.id), Text(job.name), status, progress, format_duration(elapsed(job, now)), left)
     return table
 

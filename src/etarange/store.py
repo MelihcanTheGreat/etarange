@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 from etarange.estimator import Point, Timeline, Track, active_seconds, thinned
 from etarange.progress import Progress
 from etarange.redact import mask_text
 
-STARTING, RUNNING, WAITING, DONE, ERROR = "starting", "running", "waiting", "done", "error"
-ACTIVE = (STARTING, RUNNING, WAITING)
+STARTING, RUNNING, WAITING, STALLED = "starting", "running", "waiting", "stalled"
+DONE, ERROR, STOPPED = "done", "error", "stopped"
+ACTIVE = (STARTING, RUNNING, WAITING, STALLED)
 USER, SLEEP = "user", "sleep"  # kinds of pauses
 HISTORY_RUNS = 10
 # Sample spacing as a share of the step's age: precise early on, bounded for week-long jobs.
@@ -75,6 +76,10 @@ CREATE INDEX pauses_by_job ON pauses(job_id, started_at);
 ALTER TABLE pauses ADD COLUMN kind TEXT NOT NULL DEFAULT 'user';
 CREATE INDEX jobs_by_key ON jobs(name, cwd);
 """,
+    """
+ALTER TABLE jobs ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN last_sign_at REAL;
+""",
 ]
 
 
@@ -96,6 +101,13 @@ class Job:
     session_bound: int
     child_pid: int | None
     child_token: str | None
+    stop_requested: int
+    last_sign_at: float | None  # last output or progress
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> Job:
+        # Ignore columns added by a newer version while this process was running.
+        return cls(**{field.name: row[field.name] for field in fields(cls)})
 
     @property
     def active(self) -> bool:
@@ -164,14 +176,14 @@ class Store:
 
     def job(self, job_id: int) -> Job | None:
         row = self._db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        return Job(**row) if row else None
+        return Job.from_row(row) if row else None
 
     def jobs(self) -> list[Job]:
-        return [Job(**row) for row in self._db.execute("SELECT * FROM jobs ORDER BY id DESC")]
+        return [Job.from_row(row) for row in self._db.execute("SELECT * FROM jobs ORDER BY id DESC")]
 
     def latest_job(self) -> Job | None:
         row = self._db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 1").fetchone()
-        return Job(**row) if row else None
+        return Job.from_row(row) if row else None
 
     def set_supervisor(self, job_id: int, pid: int, token: str | None, session_bound: bool) -> None:
         self._db.execute(
@@ -191,10 +203,28 @@ class Store:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             self._db.execute(
-                "UPDATE jobs SET status = ?, exit_code = ?, note = ?, ended_at = ? WHERE id = ? AND status IN (?, ?, ?)",
-                (status, exit_code, mask_text(note), at, job_id, *ACTIVE),
+                "UPDATE jobs SET status = ?, exit_code = ?, note = ?, ended_at = ? WHERE id = ? AND ended_at IS NULL",
+                (status, exit_code, mask_text(note), at, job_id),
             )
             self._end_pause(job_id, at)
+
+    def set_note(self, job_id: int, note: str) -> None:
+        self._db.execute("UPDATE jobs SET note = ? WHERE id = ?", (note, job_id))
+
+    def request_stop(self, job_id: int) -> None:
+        self._db.execute("UPDATE jobs SET stop_requested = 1 WHERE id = ?", (job_id,))
+
+    def set_last_sign(self, job_id: int, at: float) -> None:
+        self._db.execute("UPDATE jobs SET last_sign_at = ? WHERE id = ?", (at, job_id))
+
+    def set_stalled(self, job_id: int, stalled: bool) -> None:
+        before, after = (RUNNING, STALLED) if stalled else (STALLED, RUNNING)
+        self._db.execute("UPDATE jobs SET status = ? WHERE id = ? AND status = ?", (after, job_id, before))
+
+    def last_report_at(self, job_id: int) -> float:
+        """When progress was last reported, whoever reported it."""
+        query = "SELECT coalesce(max(updated_at), 0) FROM steps WHERE job_id = ?"
+        return self._db.execute(query, (job_id,)).fetchone()[0]
 
     # --- waiting for the user ---
 
@@ -203,7 +233,8 @@ class Store:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             changed = self._db.execute(
-                "UPDATE jobs SET status = ? WHERE id = ? AND status IN (?, ?)", (WAITING, job_id, RUNNING, WAITING)
+                "UPDATE jobs SET status = ? WHERE id = ? AND status IN (?, ?, ?)",
+                (WAITING, job_id, RUNNING, WAITING, STALLED),
             ).rowcount
             if changed:
                 self._end_pause(job_id, now)
@@ -217,7 +248,7 @@ class Store:
             self._resume(job_id, time.time())
 
     def _resume(self, job_id: int, at: float) -> None:
-        self._db.execute("UPDATE jobs SET status = ? WHERE id = ? AND status = ?", (RUNNING, job_id, WAITING))
+        self._db.execute("UPDATE jobs SET status = ? WHERE id = ? AND status IN (?, ?)", (RUNNING, job_id, WAITING, STALLED))
         self._end_pause(job_id, at)
 
     def _end_pause(self, job_id: int, at: float) -> None:
@@ -315,7 +346,7 @@ class Store:
                ORDER BY id DESC LIMIT ?""",
             (job.name, job.cwd, job.id, DONE, job.started_at or job.created_at, HISTORY_RUNS),
         )
-        return [Job(**row) for row in rows]
+        return [Job.from_row(row) for row in rows]
 
     def history(self, job: Job) -> list[Timeline]:
         return [thinned(self.timeline(past, past.ended_at)) for past in self.earlier_runs(job)]

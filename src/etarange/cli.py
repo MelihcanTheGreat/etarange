@@ -14,9 +14,9 @@ from rich.console import Console
 
 from etarange import platform_, ui
 from etarange.evaluate import check_job, summarize
-from etarange.launcher import launch, module_args, reconcile
+from etarange.launcher import launch, module_args, reconcile, stop
 from etarange.progress import Progress, parse_count
-from etarange.store import DONE, ERROR, Job, Store
+from etarange.store import DONE, ERROR, STOPPED, Job, Store
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -24,10 +24,11 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser(
-        "run", help="start a job in the background", usage='etarange run [--name NAME] [--no-window] -- COMMAND [ARGS...]'
+        "run", help="start a job in the background", usage='etarange run [--name NAME] [--no-window] [--no-notify] -- COMMAND [ARGS...]'
     )
     run.add_argument("--name", help="display name (default: the program name)")
     run.add_argument("--no-window", action="store_true", help="do not open a watch window")
+    run.add_argument("--no-notify", action="store_true", help="no desktop notification when it ends or needs you")
 
     watch = commands.add_parser("watch", help="follow a job live; closing it does not stop the job")
     watch.add_argument("id", nargs="?", type=int, help="default: the newest job")
@@ -38,6 +39,9 @@ def build_parser() -> argparse.ArgumentParser:
     logs = commands.add_parser("logs", help="print a job's output")
     logs.add_argument("id", type=int)
     logs.add_argument("--path", action="store_true", help="print only the log file's location")
+
+    stopping = commands.add_parser("stop", help="end a job and everything it started")
+    stopping.add_argument("id", type=int)
 
     evaluate = commands.add_parser("eval", help="replay finished jobs and score the time estimates")
     evaluate.add_argument("--name", help="only jobs with this name")
@@ -68,7 +72,7 @@ def find_job(store: Store, job_id: int | None) -> Job:
 def cmd_run(args: argparse.Namespace, command: list[str], store: Store, root: Path) -> int:
     if not command:
         return fail('put the command after "--", for example: etarange run --name video -- python render.py')
-    job = launch(store, root, args.name or Path(command[0]).stem, command)
+    job = launch(store, root, args.name or Path(command[0]).stem, command, notify=not args.no_notify)
     if job.status == ERROR and job.child_pid is None:
         return fail(f"job {job.id} failed: {job.note}")
     print(f"job {job.id} started: {job.name}")
@@ -112,6 +116,15 @@ def cmd_logs(args: argparse.Namespace, store: Store) -> int:
     else:
         with open(job.log_path, "rb") as log:
             shutil.copyfileobj(log, sys.stdout.buffer)
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace, store: Store) -> int:
+    job = find_job(store, args.id)
+    if not stop(store, job):
+        return fail(f"job {job.id} has already ended ({store.job(job.id).status})")
+    ended = store.job(job.id)
+    print(f"job {job.id} {'stopped' if ended.status == STOPPED else 'left nothing running'}: {job.name}")
     return 0
 
 
@@ -198,6 +211,8 @@ def _main(argv: list[str] | None) -> int:
             return cmd_watch(args, store)
         if args.command == "logs":
             return cmd_logs(args, store)
+        if args.command == "stop":
+            return cmd_stop(args, store)
         if args.command == "eval":
             return cmd_eval(args, store)
         if args.command == "update":
