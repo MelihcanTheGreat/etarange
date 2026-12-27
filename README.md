@@ -3,7 +3,7 @@
 Run a long job outside your terminal or AI coding session, watch it in its own window, and get an honest time range
 instead of a made-up number.
 
-![etarange demo — start a job, close the terminal, the window keeps counting](docs/demo.gif)
+![etarange demo — start a job, close the terminal, the window keeps counting](https://raw.githubusercontent.com/MelihcanTheGreat/etarange/main/docs/demo.gif)
 
 ```
 ┌──────────────────────────────── etarange #7 ────────────────────────────────┐
@@ -27,13 +27,14 @@ instead of a made-up number.
 
 ## Install
 
-Needs Python 3.11 or newer. etarange is not on PyPI yet, so install it from a checkout of this repository:
+Needs Python 3.11 or newer.
 
 ```
-uv tool install .
+uv tool install etarange
 ```
 
-`pipx install .` works as well. With uv you do not need Python beforehand; it fetches one.
+`pipx install etarange` works as well, and so does `uv tool install .` in a checkout of this repository. With uv you do
+not need Python beforehand; it fetches one.
 Close the etarange window before upgrading, because Windows locks files that are in use.
 
 ## Use
@@ -134,7 +135,8 @@ variables.
 
 ## Coding agents
 
-There is a skill for Claude Code and a snippet for `CLAUDE.md` or `AGENTS.md` in [integrations](integrations/README.md).
+There is a skill for Claude Code and a snippet for `CLAUDE.md` or `AGENTS.md` in
+[integrations](https://github.com/MelihcanTheGreat/etarange/blob/main/integrations/README.md).
 
 ## Development
 
@@ -149,4 +151,4 @@ If etarange saved you some waiting, a star helps others find it.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/MelihcanTheGreat/etarange/blob/main/LICENSE)

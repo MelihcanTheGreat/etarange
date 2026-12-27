@@ -19,6 +19,10 @@ classifiers = [
 ]
 dependencies = ["rich>=13.7"]
 
+[project.urls]
+Repository = "https://github.com/MelihcanTheGreat/etarange"
+Issues = "https://github.com/MelihcanTheGreat/etarange/issues"
+
 [project.optional-dependencies]
 dev = ["pytest>=8", "tqdm>=4.66"]
 
